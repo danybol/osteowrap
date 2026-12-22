@@ -2,7 +2,7 @@
 
 - **GitHub Repo:** https://github.com/danybol/osteowrap
 - **HF Model Repo:** https://huggingface.co/Danybol2/osteowrap-mvp
-- **HF Dataset Repo:** https://huggingface.co/datasets/Danybol2/osteowrap-dataset
+- **HF Dataset Repo:** https://huggingface.co/datasets/Danybol2/osteowrap-dataset-full
 - **Drive Root Folder:** `Osteowrap` (`10BlvBVUT3oVajbbe1OKkLBRR4UzpXTBX`)
   - `data/`: `1Bje1c3hTebhg18y6hLjihgrPbYtkEPu1`
   - `qc/`: `1kiNsvonfw3Jgpe8h18zkCtXKzlGec9PB`
@@ -13,7 +13,6 @@
 
 | Task ID | Phase | Status | Gate / Notes |
 | :--- | :--- | :--- | :--- |
-| `OST-001`..`OST-008` | Phases 1–8 | **DONE** | MVP pipeline, visualization, bounded Cross-Attention Transformer (`Val Chamfer 0.15818` on 15/4). |
-| `OST-009` | Phase 9: Clean CT & Jar Filter | **DONE** | Rejected 5 CT jar/container artifacts; built clean 31/8 dataset. |
-| `OST-010` | Phase 10: Clean Tetrapod Training | **DONE** | HF Job `6b2a8996b24e6835cb5f9c89`: **Val Chamfer `0.08462`** vs `0.19935` baseline (-57.6%) + `--val-compare` sanity check. |
-| `OST-011` | Phase 11: Broad Tetrapod Expansion | **DONE** | Expanded to **58 clean specimens** (**43 train** *Squamata*/*Amphibia*/*Mammalia*, **15 val** *Aves*/*Crocodylia* holdout) + 58 QC PNGs synced to Drive & HF Hub. |
+| `OST-001`..`OST-011` | Phases 1–11 | **DONE** | Full pipeline, 58 clean specimens (57 excluding partial MRI), visualization, jar filtering. |
+| `OST-012` | Phase 12: Clade Conditioning & Flesh Floor | **DONE** | `clade_embed` (`unknown`, `aves`, `crocodylia`, `squamata`, `amphibia`, `mammalia`, `testudines`) with 30% `[UNKNOWN]` dropout + `0.02` min flesh floor (`d6fb2e4`). |
+| `OST-013` | Phase 13: Full-Pool Training & 96^3 Triceratops | **DONE** | HF Job `6b2a96b5b24e6835cb5fac8e` (`354.8s`, 51/6 split): **Val Chamfer `0.10797`** vs `0.19124` baseline (**-43.5%**). Exported `--clade crocodylia` `96^3` *Triceratops* showcase & `--val-compare` sanity check to Drive. |
