@@ -277,22 +277,128 @@ def build_albedo_dataset(
     return counts
 
 
+LVIS_ANIMAL_CATEGORIES: tuple[str, ...] = (
+    "alligator", "crocodile", "bird", "eagle", "owl", "duck", "duckling",
+    "goose", "swan", "penguin", "ostrich", "parrot", "pigeon", "crow", "hawk",
+    "lizard", "iguana", "frog", "toad", "turtle", "tortoise", "snake",
+    "bear", "deer", "elephant", "horse", "lion", "tiger", "rhinoceros",
+    "hippopotamus", "giraffe", "zebra", "wolf", "fox", "cow", "pig", "sheep", "goat",
+)
+
+
+def fetch_objaverse_dataset(
+    output_dir: Path,
+    max_assets: int = 80,
+    n_points: int = 8192,
+    val_fraction: float = 0.15,
+    taxonomic_holdout: bool = False,
+    seed: int = 42,
+) -> dict[str, int]:
+    """Fetch LVIS animal meshes from Objaverse, filter stylized/flat assets, and export .npz splits."""
+    import objaverse
+
+    rng = np.random.default_rng(seed)
+    lvis = objaverse.load_lvis_annotations()
+    uid_to_cat: dict[str, str] = {}
+    for cat in LVIS_ANIMAL_CATEGORIES:
+        for uid in lvis.get(cat, []):
+            uid_to_cat.setdefault(uid, cat)
+
+    all_uids = sorted(uid_to_cat.keys())
+    annots = objaverse.load_annotations(all_uids)
+
+    clean_uids: list[str] = []
+    for uid in all_uids:
+        meta = dict(annots.get(uid, {}))
+        meta.setdefault("name", uid_to_cat[uid])
+        if is_clean_animal_asset(meta):
+            clean_uids.append(uid)
+
+    rng.shuffle(clean_uids)
+    selected_uids = clean_uids[:max_assets]
+    objects = objaverse.load_objects(uids=selected_uids, download_processes=4)
+
+    train_dir = output_dir / "train"
+    val_dir = output_dir / "val"
+    train_dir.mkdir(parents=True, exist_ok=True)
+    val_dir.mkdir(parents=True, exist_ok=True)
+
+    counts = {"candidates": len(clean_uids), "downloaded": len(objects), "processed": 0, "skipped": 0, "train": 0, "val": 0}
+    for uid, glb_path in objects.items():
+        try:
+            loaded = trimesh.load(glb_path, force="mesh")
+            if isinstance(loaded, trimesh.Scene):
+                loaded = loaded.dump(concatenate=True)
+            sample = extract_surface_albedo(loaded, n_points=n_points, seed=seed)
+            # Skip untextured / flat single-colour meshes
+            if float(sample["surface_albedo"].std(axis=0).max()) < 0.02:
+                counts["skipped"] += 1
+                continue
+        except Exception:
+            counts["skipped"] += 1
+            continue
+
+        meta = annots.get(uid, {})
+        cat = uid_to_cat[uid]
+        text = " ".join(
+            [cat, str(meta.get("name", "")), str(meta.get("tags", "")), str(meta.get("categories", ""))]
+        )
+        clade = infer_clade_from_text(text)
+        clade_id = np.int64(CLADE_TO_ID.get(clade.lower(), 0))
+        traits_res = resolve_traits(cat, clade)
+        trait_ids = np.asarray(encode_traits(traits_res["traits"]), dtype=np.int64)
+
+        if taxonomic_holdout:
+            is_val = clade in {"aves", "crocodylia"}
+        else:
+            is_val = rng.random() < val_fraction
+
+        split_dir = val_dir if is_val else train_dir
+        np.savez_compressed(
+            split_dir / f"{cat}_{uid[:8]}.npz",
+            surface_points=sample["surface_points"],
+            surface_normals=sample["surface_normals"],
+            surface_albedo=sample["surface_albedo"],
+            clade_id=clade_id,
+            trait_ids=trait_ids,
+        )
+        counts["processed"] += 1
+        counts["val" if is_val else "train"] += 1
+
+    return counts
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build filtered 3D mesh albedo .npz dataset.")
-    parser.add_argument("--input-dir", required=True, type=Path)
+    parser.add_argument("--input-dir", type=Path, default=None)
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--fetch-objaverse", action="store_true")
+    parser.add_argument("--max-assets", type=int, default=80)
     parser.add_argument("--n-points", type=int, default=8192)
     parser.add_argument("--val-fraction", type=float, default=0.15)
+    parser.add_argument("--taxonomic-holdout", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    counts = build_albedo_dataset(
-        input_dir=args.input_dir,
-        output_dir=args.output_dir,
-        n_points=args.n_points,
-        val_fraction=args.val_fraction,
-        seed=args.seed,
-    )
+    if args.fetch_objaverse:
+        counts = fetch_objaverse_dataset(
+            output_dir=args.output_dir,
+            max_assets=args.max_assets,
+            n_points=args.n_points,
+            val_fraction=args.val_fraction,
+            taxonomic_holdout=args.taxonomic_holdout,
+            seed=args.seed,
+        )
+    elif args.input_dir is not None:
+        counts = build_albedo_dataset(
+            input_dir=args.input_dir,
+            output_dir=args.output_dir,
+            n_points=args.n_points,
+            val_fraction=args.val_fraction,
+            seed=args.seed,
+        )
+    else:
+        raise ValueError("Provide --input-dir or --fetch-objaverse.")
     print(json.dumps(counts, indent=2))
 
 
