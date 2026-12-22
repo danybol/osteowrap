@@ -1,0 +1,129 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujoco model="triceratops_standing">
+  <compiler angle="degree" coordinate="local" inertiafromgeom="false" meshdir="meshes" />
+  <option timestep="0.002" gravity="0 0 -9.81" integrator="implicitfast" />
+  <default>
+    <joint damping="120.0" armature="2.0" limited="true" />
+    <geom contype="4" conaffinity="0" condim="3" friction="1.0 0.01 0.001" solref="0.02 1.0" solimp="0.9 0.95 0.001" />
+    </default>
+  <asset>
+    <texture name="grid" type="2d" builtin="checker" width="512" height="512" rgb1="0.14 0.17 0.22" rgb2="0.22 0.26 0.32" />
+    <material name="grid" texture="grid" texrepeat="20 20" reflectance="0.1" />
+    <material name="bone_mat" rgba="0.88 0.82 0.70 1.0" />
+    <material name="proxy_mat" rgba="0.25 0.65 0.90 0.20" />
+    <mesh name="mesh_pelvis" file="pelvis.stl" />
+    <mesh name="mesh_torso" file="torso.stl" />
+    <mesh name="mesh_neck_head_frill" file="neck_head_frill.stl" />
+    <mesh name="mesh_tail_1" file="tail_1.stl" />
+    <mesh name="mesh_tail_2" file="tail_2.stl" />
+    <mesh name="mesh_tail_3" file="tail_3.stl" />
+    <mesh name="mesh_hl_upper" file="hl_upper.stl" />
+    <mesh name="mesh_hl_lower" file="hl_lower.stl" />
+    <mesh name="mesh_hl_foot" file="hl_foot.stl" />
+    <mesh name="mesh_hr_upper" file="hr_upper.stl" />
+    <mesh name="mesh_hr_lower" file="hr_lower.stl" />
+    <mesh name="mesh_hr_foot" file="hr_foot.stl" />
+    </asset>
+  <worldbody>
+    <light pos="0 0 10" dir="0 0 -1" diffuse="0.9 0.9 0.9" />
+    <geom name="floor" type="plane" size="25 25 0.1" material="grid" contype="1" conaffinity="5" />
+    <body name="pelvis" pos="-0.96714 0.02175 2.82894">
+      <freejoint name="root" />
+      <inertial pos="-0.01447 0.01871 0.04032" mass="3090.61" fullinertia="1275.69310 1509.86120 1086.48760 -66.59860 -44.37200 68.54430" />
+      <geom name="vis_pelvis" type="mesh" mesh="mesh_pelvis" material="bone_mat" contype="0" conaffinity="0" />
+      <geom name="col_pelvis" type="box" pos="-0.08813 0.23336 -0.16067" size="0.70169 0.62230 0.77801" material="proxy_mat" />
+      <body name="torso" pos="0.71714 -0.02175 -0.27894">
+        <joint name="torso_pitch" type="hinge" axis="0 1 0" range="-15 15" />
+        <joint name="torso_yaw" type="hinge" axis="0 0 1" range="-15 15" />
+        <inertial pos="0.70437 0.24434 -0.24380" mass="4717.62" fullinertia="4143.21610 3720.26640 2405.84160 119.27210 21.48970 957.75020" />
+        <geom name="vis_torso" type="mesh" mesh="mesh_torso" material="bone_mat" contype="0" conaffinity="0" />
+        <geom name="col_torso" type="box" pos="0.74906 0.36455 -0.35195" size="0.65685 0.84478 1.16182" material="proxy_mat" />
+        <body name="neck_head_frill" pos="1.50000 0.00000 -0.20000">
+          <joint name="neck_head_frill_pitch" type="hinge" axis="0 1 0" range="-25 25" />
+          <joint name="neck_head_frill_yaw" type="hinge" axis="0 0 1" range="-25 25" />
+          <inertial pos="0.72571 0.42253 -0.41623" mass="3101.93" fullinertia="1807.85580 1946.85310 975.71730 -152.32060 229.67500 406.31070" />
+          <geom name="vis_neck_head_frill" type="mesh" mesh="mesh_neck_head_frill" material="bone_mat" contype="0" conaffinity="0" />
+          <geom name="col_neck_head_frill" type="box" pos="0.68389 0.32534 -0.31507" size="0.59571 0.50648 0.96316" material="proxy_mat" />
+          </body>
+        </body>
+      <body name="tail_1" pos="-0.88286 -0.02175 -0.07894">
+        <joint name="tail_1_pitch" type="hinge" axis="0 1 0" range="-25 25" />
+        <joint name="tail_1_yaw" type="hinge" axis="0 0 1" range="-25 25" />
+        <inertial pos="-0.60953 -0.18986 -0.19137" mass="1521.03" fullinertia="905.03250 1095.89160 385.23860 -88.25490 99.64190 56.47250" />
+        <geom name="vis_tail_1" type="mesh" mesh="mesh_tail_1" material="bone_mat" contype="0" conaffinity="0" />
+        <geom name="col_tail_1" type="box" pos="-0.64100 -0.19544 -0.91797" size="0.64209 0.34522 1.30251" material="proxy_mat" />
+        <body name="tail_2" pos="-1.45000 -0.25011 -0.00792">
+          <joint name="tail_2_pitch" type="hinge" axis="0 1 0" range="-30 30" />
+          <joint name="tail_2_yaw" type="hinge" axis="0 0 1" range="-30 30" />
+          <inertial pos="-0.54466 -0.80479 -0.01216" mass="1132.68" fullinertia="301.23330 255.09380 346.55960 -128.34790 1.71540 -2.86890" />
+          <geom name="vis_tail_2" type="mesh" mesh="mesh_tail_2" material="bone_mat" contype="0" conaffinity="0" />
+          <geom name="col_tail_2" type="box" pos="-0.49185 -0.93832 -0.10675" size="0.52419 0.61905 0.36276" material="proxy_mat" />
+          <body name="tail_3" pos="-1.60000 -0.74228 -0.04890">
+            <joint name="tail_3_pitch" type="hinge" axis="0 1 0" range="-35 35" />
+            <joint name="tail_3_yaw" type="hinge" axis="0 0 1" range="-35 35" />
+            <inertial pos="0.32262 -2.28450 0.07453" mass="1197.41" fullinertia="1006.16500 144.16540 1019.24460 -168.67870 -20.22800 -62.25090" />
+            <geom name="vis_tail_3" type="mesh" mesh="mesh_tail_3" material="bone_mat" contype="0" conaffinity="0" />
+            <geom name="col_tail_3" type="box" pos="0.08389 -2.27922 0.07419" size="0.38450 1.23840 0.18224" material="proxy_mat" />
+            </body>
+          </body>
+        </body>
+      <body name="hl_upper" pos="0.09602 0.04085 -0.99680">
+        <joint name="hl_upper_joint" type="hinge" axis="0.00000 1.00000 0.00000" range="-40 40" />
+        <inertial pos="-0.01625 0.10791 -0.26622" mass="695.79" fullinertia="107.66300 151.42960 201.11840 -48.99060 6.54810 -1.63700" />
+        <geom name="vis_hl_upper" type="mesh" mesh="mesh_hl_upper" material="bone_mat" contype="0" conaffinity="0" />
+        <geom name="col_hl_upper" type="capsule" pos="-0.03398 0.25659 -0.32395" size="0.6081 0.1458" material="proxy_mat" />
+        <body name="hl_lower" pos="-0.78358 -0.28455 -0.61334">
+          <joint name="hl_lower_joint" type="hinge" axis="0.00000 1.00000 0.00000" range="-25 45" />
+          <inertial pos="0.02889 0.16849 -0.34335" mass="210.36" fullinertia="14.66510 21.67250 14.02810 -0.15930 0.23890 1.51300" />
+          <geom name="vis_hl_lower" type="mesh" mesh="mesh_hl_lower" material="bone_mat" contype="0" conaffinity="0" />
+          <geom name="col_hl_lower" type="capsule" pos="0.09164 0.01420 -0.35763" size="0.1200 0.1609" material="proxy_mat" />
+          <body name="hl_foot" pos="0.08113 0.04362 -0.64199">
+            <joint name="hl_foot_joint" type="hinge" axis="0.00000 1.00000 0.00000" range="-25 25" />
+            <inertial pos="0.13823 0.15969 -0.49907" mass="307.44" fullinertia="24.41760 47.19160 39.34600 -4.57660 11.38700 3.10550" />
+            <geom name="vis_hl_foot" type="mesh" mesh="mesh_hl_foot" material="bone_mat" contype="0" conaffinity="0" />
+            <geom name="col_hl_foot" type="box" pos="0.00000 0.00000 -0.28841" size="0.41112 0.18000 0.28841" material="proxy_mat" contype="1" conaffinity="0" />
+            </body>
+          </body>
+        </body>
+      <body name="hr_upper" pos="-0.08921 -0.37934 -1.01823">
+        <joint name="hr_upper_joint" type="hinge" axis="0.00000 1.00000 0.00000" range="-40 40" />
+        <inertial pos="0.06031 -0.12698 -0.37512" mass="307.44" fullinertia="23.11000 40.76260 30.73770 -0.98070 -3.37800 -0.32690" />
+        <geom name="vis_hr_upper" type="mesh" mesh="mesh_hr_upper" material="bone_mat" contype="0" conaffinity="0" />
+        <geom name="col_hr_upper" type="capsule" pos="-0.11342 -0.03281 -0.31246" size="0.1347 0.1406" material="proxy_mat" />
+        <body name="hr_lower" pos="-0.59203 -0.00271 -0.59825">
+          <joint name="hr_lower_joint" type="hinge" axis="0.00000 1.00000 0.00000" range="-25 45" />
+          <inertial pos="-0.04877 -0.10282 -0.30566" mass="291.26" fullinertia="25.76460 33.75850 19.95600 1.72530 -2.41540 0.05750" />
+          <geom name="vis_hr_lower" type="mesh" mesh="mesh_hr_lower" material="bone_mat" contype="0" conaffinity="0" />
+          <geom name="col_hr_lower" type="capsule" pos="0.09210 0.00491 -0.34221" size="0.1200 0.1540" material="proxy_mat" />
+          <body name="hr_foot" pos="0.13349 -0.01449 -0.63806">
+            <joint name="hr_foot_joint" type="hinge" axis="0.00000 1.00000 0.00000" range="-25 25" />
+            <inertial pos="0.20038 -0.08725 -0.45774" mass="420.71" fullinertia="35.06350 59.11160 53.69680 -6.68890 3.50370 -2.62780" />
+            <geom name="vis_hr_foot" type="mesh" mesh="mesh_hr_foot" material="bone_mat" contype="0" conaffinity="0" />
+            <geom name="col_hr_foot" type="box" pos="0.00000 0.00000 -0.28720" size="0.36595 0.18000 0.28720" material="proxy_mat" contype="1" conaffinity="0" />
+            </body>
+          </body>
+        </body>
+      </body>
+    </worldbody>
+  <actuator>
+    <position name="act_torso_pitch" joint="torso_pitch" kp="300000.0" kv="45000.0" forcerange="-1000000 1000000" />
+    <position name="act_torso_yaw" joint="torso_yaw" kp="300000.0" kv="45000.0" forcerange="-1000000 1000000" />
+    <position name="act_neck_head_frill_pitch" joint="neck_head_frill_pitch" kp="300000.0" kv="45000.0" forcerange="-1000000 1000000" />
+    <position name="act_neck_head_frill_yaw" joint="neck_head_frill_yaw" kp="300000.0" kv="45000.0" forcerange="-1000000 1000000" />
+    <position name="act_tail_1_pitch" joint="tail_1_pitch" kp="120000.0" kv="18000.0" forcerange="-1000000 1000000" />
+    <position name="act_tail_1_yaw" joint="tail_1_yaw" kp="120000.0" kv="18000.0" forcerange="-1000000 1000000" />
+    <position name="act_tail_2_pitch" joint="tail_2_pitch" kp="120000.0" kv="18000.0" forcerange="-1000000 1000000" />
+    <position name="act_tail_2_yaw" joint="tail_2_yaw" kp="120000.0" kv="18000.0" forcerange="-1000000 1000000" />
+    <position name="act_tail_3_pitch" joint="tail_3_pitch" kp="120000.0" kv="18000.0" forcerange="-1000000 1000000" />
+    <position name="act_tail_3_yaw" joint="tail_3_yaw" kp="120000.0" kv="18000.0" forcerange="-1000000 1000000" />
+    <position name="act_hl_upper_joint" joint="hl_upper_joint" kp="300000.0" kv="45000.0" forcerange="-1000000 1000000" />
+    <position name="act_hl_lower_joint" joint="hl_lower_joint" kp="180000.0" kv="27000.0" forcerange="-1000000 1000000" />
+    <position name="act_hl_foot_joint" joint="hl_foot_joint" kp="80000.0" kv="12000.0" forcerange="-1000000 1000000" />
+    <position name="act_hr_upper_joint" joint="hr_upper_joint" kp="300000.0" kv="45000.0" forcerange="-1000000 1000000" />
+    <position name="act_hr_lower_joint" joint="hr_lower_joint" kp="180000.0" kv="27000.0" forcerange="-1000000 1000000" />
+    <position name="act_hr_foot_joint" joint="hr_foot_joint" kp="80000.0" kv="12000.0" forcerange="-1000000 1000000" />
+    </actuator>
+  <keyframe>
+    <key name="standing" qpos="-0.96714 0.02175 2.82894 1.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000 0.00000" />
+    </keyframe>
+  </mujoco>
