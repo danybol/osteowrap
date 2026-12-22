@@ -77,6 +77,8 @@ def infer_clade_from_text(text: str) -> str:
 
 def normalize_mesh(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, np.ndarray, float]:
     """Normalize mesh vertices into [-1, 1]^3 using centroid and max radius."""
+    if len(mesh.vertices) == 0:
+        raise ValueError("Empty mesh with zero vertices.")
     centroid = mesh.vertices.mean(axis=0)
     centered = mesh.vertices - centroid
     radius = float(np.linalg.norm(centered, axis=1).max())
@@ -323,21 +325,10 @@ def fetch_objaverse_dataset(
     train_dir.mkdir(parents=True, exist_ok=True)
     val_dir.mkdir(parents=True, exist_ok=True)
 
+    import gc
+
     counts = {"candidates": len(clean_uids), "downloaded": len(objects), "processed": 0, "skipped": 0, "train": 0, "val": 0}
     for uid, glb_path in objects.items():
-        try:
-            loaded = trimesh.load(glb_path, force="mesh")
-            if isinstance(loaded, trimesh.Scene):
-                loaded = loaded.dump(concatenate=True)
-            sample = extract_surface_albedo(loaded, n_points=n_points, seed=seed)
-            # Skip untextured / flat single-colour meshes
-            if float(sample["surface_albedo"].std(axis=0).max()) < 0.02:
-                counts["skipped"] += 1
-                continue
-        except Exception:
-            counts["skipped"] += 1
-            continue
-
         meta = annots.get(uid, {})
         cat = uid_to_cat[uid]
         text = " ".join(
@@ -354,8 +345,32 @@ def fetch_objaverse_dataset(
             is_val = rng.random() < val_fraction
 
         split_dir = val_dir if is_val else train_dir
+        out_npz = split_dir / f"{cat}_{uid[:8]}.npz"
+        if out_npz.exists():
+            counts["processed"] += 1
+            counts["val" if is_val else "train"] += 1
+            continue
+
+        try:
+            if Path(glb_path).stat().st_size > 40 * 1024 * 1024:
+                counts["skipped"] += 1
+                continue
+            loaded = trimesh.load(glb_path, force="mesh")
+            if isinstance(loaded, trimesh.Scene):
+                loaded = loaded.dump(concatenate=True)
+            sample = extract_surface_albedo(loaded, n_points=n_points, seed=seed)
+            # Skip untextured / flat single-colour meshes
+            if float(sample["surface_albedo"].std(axis=0).max()) < 0.02:
+                counts["skipped"] += 1
+                continue
+        except Exception:
+            counts["skipped"] += 1
+            continue
+        finally:
+            gc.collect()
+
         np.savez_compressed(
-            split_dir / f"{cat}_{uid[:8]}.npz",
+            out_npz,
             surface_points=sample["surface_points"],
             surface_normals=sample["surface_normals"],
             surface_albedo=sample["surface_albedo"],
