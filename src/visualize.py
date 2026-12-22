@@ -181,13 +181,118 @@ def build_showcase(
     }
 
 
+def render_val_comparison(
+    ckpt_path: Path,
+    dataset_dir: Path,
+    meshes_dir: Path,
+    out_png: Path,
+    arch: str = "transformer",
+    grid_res: int = 52,
+) -> Path:
+    """Standard model sanity check: side-by-side Real CT Skin vs. Predicted Skin on held-out val set."""
+    from skimage.measure import marching_cubes
+    import torch
+    from src.data.build_dataset import normalize_pair
+    from src.model.network import OsteoWrapNet
+    from src.model.transformer import CrossAttentionSDFTransformer
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model: torch.nn.Module = (
+        CrossAttentionSDFTransformer().to(device) if arch == "transformer" else OsteoWrapNet().to(device)
+    )
+    model.load_state_dict(torch.load(ckpt_path, map_location=device)["model_state_dict"])
+    model.eval()
+
+    val_ids = sorted([p.stem for p in (dataset_dir / "val").glob("*.npz")])
+    if not val_ids:
+        raise RuntimeError(f"No validation .npz files found in {dataset_dir / 'val'}")
+
+    g = np.linspace(-1.35, 1.35, grid_res, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
+    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    step = (g[-1] - g[0]) / (grid_res - 1)
+
+    fig, axes = plt.subplots(len(val_ids), 3, figsize=(14, 4.2 * len(val_ids)), facecolor="#0f172a")
+    if len(val_ids) == 1:
+        axes = np.expand_dims(axes, 0)
+
+    for row, vid in enumerate(val_ids):
+        bone_raw = trimesh.load(meshes_dir / vid / "bone.ply", force="mesh")
+        skin_raw = trimesh.load(meshes_dir / vid / "skin.ply", force="mesh")
+        b_norm, s_norm, _, _ = normalize_pair(bone_raw, skin_raw)
+
+        npz = np.load(dataset_dir / "val" / f"{vid}.npz")
+        bone_in = torch.from_numpy(
+            np.concatenate([npz["bone_points"], npz["bone_normals"]], axis=-1)
+        ).unsqueeze(0).to(device)
+
+        preds = []
+        with torch.no_grad():
+            for i in range(0, len(grid_pts), 4096):
+                c = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
+                preds.append(model(bone_in, c).squeeze(0).cpu().numpy())
+        sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
+        level = 0.0 if (sdf_grid.min() < 0.0 < sdf_grid.max()) else float(sdf_grid.min() + 0.02)
+        verts, faces, _, _ = marching_cubes(sdf_grid, level=level)
+        pred_mesh = trimesh.Trimesh(vertices=verts * step + g[0], faces=faces, process=True)
+        smoothing.filter_taubin(pred_mesh, lamb=0.5, nu=-0.53, iterations=8)
+
+        b_pts = b_norm.sample(2500)
+        gt_pts = s_norm.sample(3000)
+        pr_pts = pred_mesh.sample(3000)
+
+        d = torch.cdist(torch.from_numpy(pr_pts).float(), torch.from_numpy(gt_pts).float(), p=2)
+        cd = float((d.min(dim=1).values.mean() + d.min(dim=0).values.mean()).item())
+
+        titles = [f"{vid} — Real CT Skin + Bone", f"{vid} — Predicted Skin + Bone", f"{vid} — Overlay (CD={cd:.4f})"]
+        for col, ax in enumerate(axes[row]):
+            ax.set_facecolor("#0f172a")
+            if col == 0:
+                ax.scatter(gt_pts[:, 0], gt_pts[:, 2], s=1.8, c="#22c55e", alpha=0.30, label="Real Skin")
+                ax.scatter(b_pts[:, 0], b_pts[:, 2], s=1.5, c="#f8fafc", alpha=0.55, label="Bone")
+            elif col == 1:
+                ax.scatter(pr_pts[:, 0], pr_pts[:, 2], s=1.8, c="#38bdf8", alpha=0.30, label="Pred Skin")
+                ax.scatter(b_pts[:, 0], b_pts[:, 2], s=1.5, c="#f8fafc", alpha=0.55, label="Bone")
+            else:
+                ax.scatter(gt_pts[:, 0], gt_pts[:, 2], s=1.6, c="#22c55e", alpha=0.25, label="Real Skin")
+                ax.scatter(pr_pts[:, 0], pr_pts[:, 2], s=1.6, c="#38bdf8", alpha=0.25, label="Pred Skin")
+            ax.set_title(titles[col], color="#e2e8f0", fontsize=10)
+            ax.set_aspect("equal")
+            ax.axis("off")
+            if row == 0:
+                ax.legend(loc="upper right", markerscale=4, fontsize=8)
+
+    fig.suptitle(f"Held-Out Validation Sanity Check ({arch})", color="#f8fafc", fontsize=13, y=0.995)
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=150, facecolor="#0f172a")
+    plt.close(fig)
+    return out_png
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bone", required=True)
-    parser.add_argument("--envelope", required=True)
+    parser.add_argument("--bone", default=None)
+    parser.add_argument("--envelope", default=None)
     parser.add_argument("--out-dir", default="outputs")
     parser.add_argument("--taubin-iters", type=int, default=12)
+    parser.add_argument("--val-compare", action="store_true", help="Run standard val real-vs-pred sanity check")
+    parser.add_argument("--ckpt", default="outputs/checkpoints/osteowrap-transformer-mvp.pt")
+    parser.add_argument("--arch", choices=["pointnet", "transformer"], default="transformer")
+    parser.add_argument("--dataset-dir", default="data/dataset")
+    parser.add_argument("--meshes-dir", default="data/meshes")
     args = parser.parse_args()
+
+    if args.val_compare:
+        out = render_val_comparison(
+            Path(args.ckpt), Path(args.dataset_dir), Path(args.meshes_dir),
+            Path(args.out_dir) / "val_pred_vs_real.png", arch=args.arch,
+        )
+        print(f"val_compare: {out}")
+        return
+
+    if not args.bone or not args.envelope:
+        parser.error("--bone and --envelope are required unless --val-compare is set.")
 
     res = build_showcase(Path(args.bone), Path(args.envelope), Path(args.out_dir), args.taubin_iters)
     for k, v in res.items():
