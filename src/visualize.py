@@ -184,6 +184,211 @@ def build_showcase(
     }
 
 
+def _fbm_3d(pts: np.ndarray, freqs: tuple[float, ...], seed: int = 42) -> np.ndarray:
+    """Deterministic multi-octave 3D trigonometric noise in [-1, 1]."""
+    rng = np.random.default_rng(seed)
+    out = np.zeros(len(pts), dtype=np.float32)
+    amp = 1.0
+    total_amp = 0.0
+    for f in freqs:
+        dirs = rng.normal(size=(6, 3)).astype(np.float32)
+        dirs /= np.linalg.norm(dirs, axis=1, keepdims=True) + 1e-8
+        phases = rng.uniform(0, 2 * np.pi, size=(6,)).astype(np.float32)
+        proj = (pts @ dirs.T) * f + phases
+        out += amp * np.sin(proj).mean(axis=1)
+        total_amp += amp
+        amp *= 0.55
+    return out / max(total_amp, 1e-6)
+
+
+def _compute_textured_skin(skin: trimesh.Trimesh, palette: str = "ceratopsian") -> np.ndarray:
+    """Compute studio-lit, anatomically countershaded, pebble/fur-textured hide RGB."""
+    s_tris = skin.vertices[skin.faces]
+    centers = s_tris.mean(axis=1).astype(np.float32)
+    normals = skin.face_normals.astype(np.float32)
+
+    c_min = centers.min(axis=0)
+    c_max = centers.max(axis=0)
+    c_span = np.maximum(c_max - c_min, 1e-5)
+    pts_n = (centers - c_min) / c_span.max()
+    z_norm = np.clip((centers[:, 2] - c_min[2]) / c_span[2], 0.0, 1.0)
+
+    macro = _fbm_3d(pts_n, (5.0, 9.5, 17.0), seed=7)
+    micro = _fbm_3d(pts_n, (38.0, 68.0, 110.0), seed=19)
+
+    bump_x = _fbm_3d(pts_n + np.array([0.005, 0, 0], dtype=np.float32), (45.0, 85.0), seed=31)
+    bump_y = _fbm_3d(pts_n + np.array([0, 0.005, 0], dtype=np.float32), (45.0, 85.0), seed=37)
+    bump_z = _fbm_3d(pts_n + np.array([0, 0, 0.005], dtype=np.float32), (45.0, 85.0), seed=41)
+    perturbed = normals + 0.22 * np.stack([bump_x, bump_y, bump_z], axis=1)
+    perturbed /= np.linalg.norm(perturbed, axis=1, keepdims=True) + 1e-8
+
+    dorsal_t = np.clip(0.65 * z_norm + 0.35 * (normals[:, 2] * 0.5 + 0.5) + 0.08 * macro, 0.0, 1.0)
+
+    if palette == "trex":
+        ventral_rgb = np.array([0.60, 0.54, 0.43], dtype=np.float32)
+        flank_rgb = np.array([0.39, 0.36, 0.27], dtype=np.float32)
+        dorsal_rgb = np.array([0.24, 0.25, 0.21], dtype=np.float32)
+    elif palette == "mammuthus":
+        ventral_rgb = np.array([0.48, 0.36, 0.27], dtype=np.float32)
+        flank_rgb = np.array([0.38, 0.27, 0.19], dtype=np.float32)
+        dorsal_rgb = np.array([0.25, 0.17, 0.12], dtype=np.float32)
+    else:  # ceratopsian / default
+        ventral_rgb = np.array([0.65, 0.58, 0.45], dtype=np.float32)
+        flank_rgb = np.array([0.46, 0.43, 0.32], dtype=np.float32)
+        dorsal_rgb = np.array([0.30, 0.34, 0.25], dtype=np.float32)
+
+    albedo = np.zeros((len(centers), 3), dtype=np.float32)
+    low = dorsal_t < 0.5
+    t_lo = (dorsal_t[low] / 0.5)[:, None]
+    albedo[low] = (1.0 - t_lo) * ventral_rgb + t_lo * flank_rgb
+    t_hi = ((dorsal_t[~low] - 0.5) / 0.5)[:, None]
+    albedo[~low] = (1.0 - t_hi) * flank_rgb + t_hi * dorsal_rgb
+
+    if palette == "mammuthus":
+        fur = np.sin(pts_n[:, 0] * 140.0 + macro * 6.0) * 0.5 + 0.5
+        albedo *= 1.0 + 0.14 * micro[:, None] + 0.10 * (fur[:, None] - 0.5)
+    else:
+        stripes = np.sin(pts_n[:, 1] * 24.0 + macro * 4.0) * 0.5 + 0.5
+        albedo *= 1.0 + 0.13 * micro[:, None] + 0.08 * (stripes[:, None] - 0.5)
+    albedo = np.clip(albedo, 0.0, 1.0)
+
+    key_light = np.array([0.45, -0.45, 0.77], dtype=np.float32)
+    key_light /= np.linalg.norm(key_light)
+    fill_light = np.array([-0.6, 0.55, 0.45], dtype=np.float32)
+    fill_light /= np.linalg.norm(fill_light)
+    shade = np.clip(
+        0.26 + 0.68 * np.clip(perturbed @ key_light, 0.0, 1.0) + 0.24 * np.clip(perturbed @ fill_light, 0.0, 1.0),
+        0.18,
+        1.15,
+    )
+    return np.clip(albedo * shade[:, None], 0.0, 1.0)
+
+
+def build_reveal_spin_gif(
+    out_gif: Path,
+    bone_path: Path | None = None,
+    env_path: Path | None = None,
+    showcase_glb: Path | None = None,
+    taubin_iters: int = 12,
+    title: str | None = None,
+    palette: str = "ceratopsian",
+    duration_ms: int = 100,
+    n_skel: int = 24,
+    n_reveal: int = 36,
+    n_solidify: int = 24,
+    n_orbit: int = 60,
+    subdivide_skin: bool = True,
+) -> Path:
+    """Render a slow 4-stage GIF: skeleton -> translucent sweep -> solid textured hide -> 360° spin."""
+    if showcase_glb is not None:
+        scene = trimesh.load(showcase_glb)
+        bone_r = _decimate_for_render(scene.geometry["skeleton"], max_faces=6000)
+        skin_r = _decimate_for_render(scene.geometry["soft_tissue_envelope"], max_faces=6000)
+        label = title or showcase_glb.stem
+    elif bone_path is not None and env_path is not None:
+        bone = trimesh.load(bone_path, force="mesh")
+        skin = trimesh.load(env_path, force="mesh")
+        if taubin_iters > 0:
+            smoothing.filter_taubin(skin, lamb=0.5, nu=-0.53, iterations=taubin_iters)
+        trimesh.repair.fix_normals(skin)
+        bone_r = _decimate_for_render(bone, max_faces=6000)
+        skin_r = _decimate_for_render(skin, max_faces=6000)
+        label = title or bone_path.stem
+    else:
+        raise ValueError("Provide either showcase_glb or both bone_path and env_path.")
+
+    skin_hi = skin_r.subdivide() if subdivide_skin else skin_r
+    trimesh.repair.fix_normals(skin_hi)
+
+    b_tris = bone_r.vertices[bone_r.faces]
+    s_tris = skin_hi.vertices[skin_hi.faces]
+
+    light = np.array([0.4, 0.5, 0.77], dtype=np.float32)
+    light /= np.linalg.norm(light)
+    b_shade = np.clip(0.35 + 0.65 * np.abs(bone_r.face_normals @ light), 0.2, 1.0)
+    b_base_rgb = np.stack([0.90 * b_shade, 0.84 * b_shade, 0.72 * b_shade], axis=1).astype(np.float32)
+
+    s_shade = np.clip(0.35 + 0.65 * np.abs(skin_hi.face_normals @ light), 0.2, 1.0)
+    s_ghost_rgb = np.stack([0.50 * s_shade, 0.74 * s_shade, 0.94 * s_shade], axis=1).astype(np.float32)
+    s_tex_rgb = _compute_textured_skin(skin_hi, palette=palette)
+
+    ext = skin_hi.bounds[1] - skin_hi.bounds[0]
+    sweep_axis = 0 if ext[0] >= ext[1] else 1
+    tri_coord = s_tris[:, :, sweep_axis].mean(axis=1)
+    c_min, c_max = float(tri_coord.min()), float(tri_coord.max())
+    tri_t = (c_max - tri_coord) / max(c_max - c_min, 1e-6)
+
+    all_v = np.vstack([skin_hi.vertices, bone_r.vertices])
+    center = all_v.mean(axis=0)
+    span = (all_v.max(axis=0) - all_v.min(axis=0)).max() * 0.38
+
+    total_frames = n_skel + n_reveal + n_solidify + n_orbit
+    band_width = 0.14
+    frames: list[Image.Image] = []
+
+    for i in range(total_frames):
+        if i < n_skel:
+            azim = 25.0 + 30.0 * (i / max(n_skel - 1, 1))
+            bone_alpha, skin_mode, p = 0.96, "none", 0.0
+            subtitle = f"1/4 · Fossil Skeleton ({label})"
+        elif i < n_skel + n_reveal:
+            p = (i - n_skel + 1) / float(max(n_reveal, 1))
+            azim = 55.0 + 50.0 * p
+            bone_alpha, skin_mode = 0.96, "reveal"
+            subtitle = f"2/4 · Translucent Soft-Tissue Envelope ({int(round(p * 100))}%)"
+        elif i < n_skel + n_reveal + n_solidify:
+            p = (i - (n_skel + n_reveal) + 1) / float(max(n_solidify, 1))
+            azim = 105.0 + 35.0 * p
+            bone_alpha, skin_mode = 0.96 * (1.0 - p), "solidify"
+            subtitle = f"3/4 · Solidifying & Texturing Hide ({int(round(p * 100))}%)"
+        else:
+            p = (i - (n_skel + n_reveal + n_solidify)) / float(max(n_orbit, 1))
+            azim = 140.0 + 360.0 * p
+            bone_alpha, skin_mode = 0.0, "solid"
+            subtitle = f"4/4 · Full 360° Textured {label}"
+
+        fig = plt.figure(figsize=(7.2, 5.4), dpi=100, facecolor="#0f172a")
+        ax = fig.add_subplot(111, projection="3d", facecolor="#0f172a")
+        fig.subplots_adjust(left=0.0, right=1.0, top=0.90, bottom=0.0)
+
+        if bone_alpha > 0.02:
+            b_cols = np.column_stack([b_base_rgb, np.full(len(b_tris), bone_alpha, dtype=np.float32)])
+            ax.add_collection3d(Poly3DCollection(b_tris, facecolors=b_cols, linewidths=0.0, edgecolor="none"))
+
+        if skin_mode == "reveal":
+            front = p * (1.0 + band_width)
+            alpha_scale = np.clip((front - tri_t) / band_width, 0.0, 1.0)
+            mask = alpha_scale > 0.01
+            if np.any(mask):
+                cols = np.column_stack([s_ghost_rgb[mask], 0.38 * alpha_scale[mask]])
+                ax.add_collection3d(Poly3DCollection(s_tris[mask], facecolors=cols, linewidths=0.0, edgecolor="none"))
+        elif skin_mode == "solidify":
+            rgb = (1.0 - p) * s_ghost_rgb + p * s_tex_rgb
+            alpha = 0.38 + (1.0 - 0.38) * p
+            cols = np.column_stack([rgb, np.full(len(s_tris), alpha, dtype=np.float32)])
+            ax.add_collection3d(Poly3DCollection(s_tris, facecolors=cols, linewidths=0.0, edgecolor="none"))
+        elif skin_mode == "solid":
+            cols = np.column_stack([s_tex_rgb, np.ones(len(s_tris), dtype=np.float32)])
+            ax.add_collection3d(Poly3DCollection(s_tris, facecolors=cols, linewidths=0.0, edgecolor="none"))
+
+        ax.set_xlim(center[0] - span, center[0] + span)
+        ax.set_ylim(center[1] - span, center[1] + span)
+        ax.set_zlim(center[2] - span, center[2] + span)
+        ax.view_init(elev=18.0, azim=azim)
+        ax.set_box_aspect([1, 1, 1])
+        ax.set_axis_off()
+
+        fig.suptitle(f"OsteoWrap — {subtitle}", color="#f8fafc", fontsize=12, y=0.95)
+        fig.canvas.draw()
+        buf = np.asarray(fig.canvas.buffer_rgba())
+        frames.append(Image.fromarray(buf).convert("RGB"))
+        plt.close(fig)
+
+    out_gif.parent.mkdir(parents=True, exist_ok=True)
+    frames[0].save(out_gif, save_all=True, append_images=frames[1:], duration=duration_ms, loop=0, optimize=True)
+    return out_gif
+
+
 def render_val_comparison(
     ckpt_path: Path,
     dataset_dir: Path,
@@ -293,8 +498,13 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--bone", default=None)
     parser.add_argument("--envelope", default=None)
+    parser.add_argument("--showcase-glb", default=None, help="Existing showcase .glb with skeleton & soft_tissue_envelope")
     parser.add_argument("--out-dir", default="outputs")
+    parser.add_argument("--out-gif", default=None, help="Output path for --reveal-gif")
     parser.add_argument("--taubin-iters", type=int, default=12)
+    parser.add_argument("--reveal-gif", action="store_true", help="Render slow skeleton -> textured skin 360 spin GIF")
+    parser.add_argument("--title", default=None, help="Display title for --reveal-gif")
+    parser.add_argument("--palette", choices=["ceratopsian", "trex", "mammuthus"], default="ceratopsian")
     parser.add_argument("--val-compare", action="store_true", help="Run standard val real-vs-pred sanity check")
     parser.add_argument("--ckpt", default="outputs/checkpoints/osteowrap-transformer-mvp.pt")
     parser.add_argument("--arch", choices=["pointnet", "transformer"], default="transformer")
@@ -310,8 +520,32 @@ def main() -> None:
         print(f"val_compare: {out}")
         return
 
+    if args.reveal_gif:
+        out_gif = Path(args.out_gif) if args.out_gif else Path(args.out_dir) / "dino_reveal_spin.gif"
+        if args.showcase_glb:
+            out = build_reveal_spin_gif(
+                out_gif=out_gif,
+                showcase_glb=Path(args.showcase_glb),
+                taubin_iters=args.taubin_iters,
+                title=args.title,
+                palette=args.palette,
+            )
+        elif args.bone and args.envelope:
+            out = build_reveal_spin_gif(
+                out_gif=out_gif,
+                bone_path=Path(args.bone),
+                env_path=Path(args.envelope),
+                taubin_iters=args.taubin_iters,
+                title=args.title,
+                palette=args.palette,
+            )
+        else:
+            parser.error("--reveal-gif requires --showcase-glb or both --bone and --envelope.")
+        print(f"reveal_gif: {out}")
+        return
+
     if not args.bone or not args.envelope:
-        parser.error("--bone and --envelope are required unless --val-compare is set.")
+        parser.error("--bone and --envelope are required unless --val-compare or --reveal-gif is set.")
 
     res = build_showcase(Path(args.bone), Path(args.envelope), Path(args.out_dir), args.taubin_iters)
     for k, v in res.items():

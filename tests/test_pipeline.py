@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 from skimage.measure import marching_cubes
 import torch
@@ -124,4 +126,34 @@ def test_asymmetric_loss_and_bridged_high_density() -> None:
     q_pts = torch.randn(1, 128, 3) * 0.5
     out = model(bone_dense, q_pts)
     assert out.shape == (1, 128)
+
+
+def test_reveal_spin_gif(tmp_path: Path) -> None:
+    from PIL import Image
+    from src.visualize import build_reveal_spin_gif
+
+    bone = trimesh.creation.icosphere(subdivisions=1, radius=0.4)
+    skin = trimesh.creation.icosphere(subdivisions=1, radius=0.6)
+    bone_p = tmp_path / "bone.ply"
+    skin_p = tmp_path / "skin.ply"
+    out_gif = tmp_path / "reveal.gif"
+    bone.export(bone_p)
+    skin.export(skin_p)
+
+    res = build_reveal_spin_gif(
+        out_gif=out_gif,
+        bone_path=bone_p,
+        env_path=skin_p,
+        taubin_iters=0,
+        title="TestDino",
+        palette="trex",
+        n_skel=2,
+        n_reveal=2,
+        n_solidify=2,
+        n_orbit=2,
+        subdivide_skin=False,
+    )
+    assert res.exists()
+    with Image.open(res) as im:
+        assert getattr(im, "n_frames", 1) == 8
 
