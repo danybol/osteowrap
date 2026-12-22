@@ -1,4 +1,4 @@
-"""Split fused Triceratops skeleton mesh into 18 articulated rigid segments and repose continuously to standing (z=0)."""
+"""Segment the Smithsonian Triceratops horridus skeleton into 18 rigid bodies and repose to standing (z=0)."""
 
 from __future__ import annotations
 
@@ -33,11 +33,20 @@ SEGMENT_NAMES = [
     "hr_foot",
 ]
 
-DEFAULT_SCALE = 450.0
+
+def _stand_up_smithsonian(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    """Rotate the lying-down Smithsonian Triceratops upright into (+X forward, +Y left, +Z up)."""
+    out = mesh.copy()
+    v = mesh.vertices
+    v_up = np.column_stack([-v[:, 1], -v[:, 2], v[:, 0]])
+    v_up[:, 2] -= v_up[:, 2].min()
+    v_up[:, 1] -= v_up[:, 1].mean()
+    out.vertices = v_up
+    return out
 
 
 def _assign_face_segments(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray:
-    """Assign each triangle face of the raw Triceratops mesh to one of the 18 segments."""
+    """Assign each triangle face of the upright Smithsonian Triceratops to one of the 18 segments."""
     tri_centers = vertices[faces].mean(axis=1)
     x = tri_centers[:, 0]
     y = tri_centers[:, 1]
@@ -45,41 +54,36 @@ def _assign_face_segments(vertices: np.ndarray, faces: np.ndarray) -> np.ndarray
 
     labels = np.full(len(tri_centers), "torso", dtype=object)
 
-    # 1. Tail (posterior X < 0.0062)
-    labels[x < 0.0028] = "tail_3"
-    labels[(x >= 0.0028) & (x < 0.0046)] = "tail_2"
-    labels[(x >= 0.0046) & (x < 0.0062)] = "tail_1"
-
-    # 2. Pelvis + Hindlimbs (0.0062 <= X < 0.0088)
-    m_pelvis_region = (x >= 0.0062) & (x < 0.0088)
-    m_hind_limb = m_pelvis_region & (z < 0.0042)
-    labels[m_pelvis_region & (z >= 0.0042)] = "pelvis"
-
-    y_mid_hind = 0.0086
-    for side, cond_y, z_foot in [("hl", y >= y_mid_hind, 0.0022), ("hr", y < y_mid_hind, 0.0018)]:
-        m_side = m_hind_limb & cond_y
-        labels[m_side & (z >= 0.0029)] = f"{side}_upper"
-        labels[m_side & (z >= z_foot) & (z < 0.0029)] = f"{side}_lower"
-        labels[m_side & (z < z_foot)] = f"{side}_foot"
-
-    # 3. Neck, Head & Frill
-    m_head = (
-        (y >= 0.0142)
-        | ((y >= 0.0120) & (z >= 0.0040))
-        | ((x >= 0.0146) & (y >= 0.0138))
-    )
+    # 1. Neck, Head & Frill (anterior X >= 1.78, or cervical neck X >= 1.55 & Z >= 1.05)
+    m_head = (x >= 1.78) | ((x >= 1.55) & (z >= 1.05))
     labels[m_head] = "neck_head_frill"
 
-    # 4. Forelimbs
-    m_fr = (~m_head) & (x >= 0.0102) & (x < 0.0134) & (y < 0.0116) & (z < 0.0036)
-    labels[m_fr & (z >= 0.0024)] = "fr_upper"
-    labels[m_fr & (z >= 0.0011) & (z < 0.0024)] = "fr_lower"
-    labels[m_fr & (z < 0.0011)] = "fr_foot"
+    # 2. Tail (posterior X < -0.70 and Z >= 1.15, or X < -1.45)
+    m_tail = (x < -1.45) | ((x < -0.70) & (z >= 1.35))
+    labels[m_tail & (x < -1.75)] = "tail_3"
+    labels[m_tail & (x >= -1.75) & (x < -1.25)] = "tail_2"
+    labels[m_tail & (x >= -1.25)] = "tail_1"
 
-    m_fl = (~m_head) & (x >= 0.0115) & (x < 0.0160) & (y >= 0.0116) & (y < 0.0142) & (z < 0.0040)
-    labels[m_fl & (z >= 0.0025)] = "fl_upper"
-    labels[m_fl & (z >= 0.0012) & (z < 0.0025)] = "fl_lower"
-    labels[m_fl & (z < 0.0012)] = "fl_foot"
+    # 3. Pelvis & Hindlimbs (-1.45 <= X < 0.25, not tail)
+    m_pelvis_region = (~m_tail) & (x < 0.25)
+    m_hind_limb = m_pelvis_region & (z < 1.58)
+    labels[m_pelvis_region & (z >= 1.58)] = "pelvis"
+
+    y_mid_hind = float(np.median(y[m_hind_limb])) if np.any(m_hind_limb) else 0.0
+    for side, cond_y in [("hl", y >= y_mid_hind), ("hr", y < y_mid_hind)]:
+        m_side = m_hind_limb & cond_y
+        labels[m_side & (z >= 1.15)] = f"{side}_upper"
+        labels[m_side & (z >= 0.80) & (z < 1.15)] = f"{side}_lower"
+        labels[m_side & (z < 0.80)] = f"{side}_foot"
+
+    # 4. Forelimbs (0.25 <= X < 1.78, Z < 1.15, not head)
+    m_fore_limb = (~m_head) & (x >= 0.25) & (z < 1.15)
+    y_mid_fore = float(np.median(y[m_fore_limb])) if np.any(m_fore_limb) else 0.0
+    for side, cond_y in [("fl", y >= y_mid_fore), ("fr", y < y_mid_fore)]:
+        m_side = m_fore_limb & cond_y
+        labels[m_side & (z >= 0.72)] = f"{side}_upper"
+        labels[m_side & (z >= 0.36) & (z < 0.72)] = f"{side}_lower"
+        labels[m_side & (z < 0.36)] = f"{side}_foot"
 
     return labels
 
@@ -98,18 +102,16 @@ def _rotate_around_pivot(pts: np.ndarray, pivot: np.ndarray, rot: Rotation) -> n
 def segment_and_repose(
     mesh_path: Path,
     out_dir: Path,
-    scale: float = DEFAULT_SCALE,
+    scale: float = 1.0,
 ) -> dict[str, Any]:
-    """Segment raw Triceratops skeleton and repose continuously around anatomical pivots (z=0)."""
+    """Segment Smithsonian Triceratops into 18 rigid bodies and repose into standing stance (z=0)."""
     loaded = trimesh.load(mesh_path)
-    if isinstance(loaded, trimesh.Scene):
-        raw_mesh = loaded.geometry["skeleton"].copy() if "skeleton" in loaded.geometry else trimesh.util.concatenate(list(loaded.geometry.values()))
-    else:
-        raw_mesh = loaded.copy()
+    raw_mesh = loaded.to_mesh() if isinstance(loaded, trimesh.Scene) else loaded.copy()
+    if scale != 1.0:
+        raw_mesh.vertices = raw_mesh.vertices * scale
 
-    face_labels = _assign_face_segments(raw_mesh.vertices, raw_mesh.faces)
-    scaled_mesh = raw_mesh.copy()
-    scaled_mesh.vertices = raw_mesh.vertices * scale
+    upright = _stand_up_smithsonian(raw_mesh)
+    face_labels = _assign_face_segments(upright.vertices, upright.faces)
 
     meshes_dir = out_dir / "meshes"
     meshes_dir.mkdir(parents=True, exist_ok=True)
@@ -119,110 +121,68 @@ def segment_and_repose(
         mask = face_labels == name
         if not np.any(mask):
             raise RuntimeError(f"Segment '{name}' has 0 faces!")
-        seg_meshes[name] = _extract_submesh(scaled_mesh, mask)
+        seg_meshes[name] = _extract_submesh(upright, mask)
 
-    # Anchor raw pelvis center at [0, 0, 2.05] (preserving continuous relative geometry!)
-    pelvis_center = seg_meshes["pelvis"].vertices.mean(axis=0)
-    shift = np.array([0.0, 0.0, 2.05], dtype=np.float64) - pelvis_center
-    for m in seg_meshes.values():
-        m.vertices = m.vertices + shift
-
-    pelvis_origin = np.array([0.0, 0.0, 2.05], dtype=np.float64)
-
-    # --- Continuous Kinematic-Chain Reposing (zero gaps!) ---
-    # 1. Tail chain: pitch down +28 deg around pelvis-tail pivot so tail is horizontal
-    tail_base_pivot = np.array([
-        seg_meshes["pelvis"].vertices[:, 0].min(),
-        seg_meshes["pelvis"].vertices[:, 1].mean(),
-        seg_meshes["pelvis"].vertices[:, 2].mean(),
-    ])
+    # --- Repose from lying-on-side museum pose to balanced quadrupedal standing (z=0) ---
+    # 1. Lift tail up (+28 deg around Y at pelvis-tail pivot) so it balances horizontally
+    tail_pivot = np.array([-0.70, 0.0, 2.15], dtype=np.float64)
     tail_rot = Rotation.from_euler("y", 28.0, degrees=True)
     for tname in ["tail_1", "tail_2", "tail_3"]:
-        seg_meshes[tname].vertices = _rotate_around_pivot(seg_meshes[tname].vertices, tail_base_pivot, tail_rot)
+        seg_meshes[tname].vertices = _rotate_around_pivot(seg_meshes[tname].vertices, tail_pivot, tail_rot)
 
-    tail_1_origin = tail_base_pivot.copy()
-    tail_2_origin = np.array([
-        seg_meshes["tail_1"].vertices[:, 0].min(),
-        seg_meshes["tail_1"].vertices[:, 1].mean(),
-        seg_meshes["tail_1"].vertices[:, 2].mean(),
-    ])
-    tail_3_origin = np.array([
-        seg_meshes["tail_2"].vertices[:, 0].min(),
-        seg_meshes["tail_2"].vertices[:, 1].mean(),
-        seg_meshes["tail_2"].vertices[:, 2].mean(),
-    ])
-
-    # 2. Torso + anterior chain: yaw -14 deg around pelvis-torso pivot to straighten spine onto +X
-    lumbar_pivot = np.array([
-        seg_meshes["pelvis"].vertices[:, 0].max(),
-        seg_meshes["pelvis"].vertices[:, 1].mean(),
-        seg_meshes["pelvis"].vertices[:, 2].mean(),
-    ])
-    torso_yaw = Rotation.from_euler("z", -14.0, degrees=True)
-    anterior_names = [
-        "torso", "neck_head_frill",
-        "fl_upper", "fl_lower", "fl_foot",
-        "fr_upper", "fr_lower", "fr_foot",
-    ]
-    for aname in anterior_names:
-        seg_meshes[aname].vertices = _rotate_around_pivot(seg_meshes[aname].vertices, lumbar_pivot, torso_yaw)
-    torso_origin = lumbar_pivot.copy()
-
-    # 3. Neck + Head + Frill: un-turn ~ -42 deg around cervical pivot (so head faces +X, frill upright!)
-    cervical_pivot = np.array([
-        seg_meshes["torso"].vertices[:, 0].max() - 0.15,
-        seg_meshes["torso"].vertices[:, 1].mean(),
-        seg_meshes["torso"].vertices[:, 2].mean() + 0.10,
-    ])
-    head_rot = Rotation.from_euler("z", -42.0, degrees=True)
+    # 2. Lift neck/head/frill up (-22 deg around Y at cervical pivot) so head is alert & off ground
+    cervical_pivot = np.array([1.75, 0.0, 1.45], dtype=np.float64)
+    head_rot = Rotation.from_euler("y", -22.0, degrees=True)
     seg_meshes["neck_head_frill"].vertices = _rotate_around_pivot(
         seg_meshes["neck_head_frill"].vertices, cervical_pivot, head_rot
     )
-    neck_origin = cervical_pivot.copy()
 
-    # 4. Plant all 4 limbs continuously from their hip/shoulder sockets down to z = 0.0
-    # Keep each limb's X/Y aligned symmetrically under hip/shoulder and stretch/shift vertically by <15% so feet sit at z=0
-    limb_origins: dict[str, np.ndarray] = {}
+    # 3. Swing hindlimbs forward (-32 deg around Y at hip) and plant hindfeet at z = 0
+    for side, y_sign in [("hl", 1.0), ("hr", -1.0)]:
+        hip_pivot = np.array([-0.20, y_sign * 0.45, 1.65], dtype=np.float64)
+        hind_rot = Rotation.from_euler("y", -32.0, degrees=True)
+        for part in ["upper", "lower", "foot"]:
+            m = seg_meshes[f"{side}_{part}"]
+            m.vertices = _rotate_around_pivot(m.vertices, hip_pivot, hind_rot)
+        dy = y_sign * 0.48 - float(seg_meshes[f"{side}_upper"].vertices[:, 1].mean())
+        for part in ["upper", "lower", "foot"]:
+            seg_meshes[f"{side}_{part}"].vertices[:, 1] += dy
+        z_foot_min = float(seg_meshes[f"{side}_foot"].vertices[:, 2].min())
+        seg_meshes[f"{side}_foot"].vertices[:, 2] -= z_foot_min
+        seg_meshes[f"{side}_lower"].vertices[:, 2] -= 0.65 * z_foot_min
+        seg_meshes[f"{side}_upper"].vertices[:, 2] -= 0.25 * z_foot_min
+
+    # 4. Align forelimbs squarely under shoulders (-10 deg around Y) and plant forefeet at z = 0
+    for side, y_sign in [("fl", 1.0), ("fr", -1.0)]:
+        sh_pivot = np.array([0.95, y_sign * 0.50, 1.25], dtype=np.float64)
+        fore_rot = Rotation.from_euler("y", -10.0, degrees=True)
+        for part in ["upper", "lower", "foot"]:
+            m = seg_meshes[f"{side}_{part}"]
+            m.vertices = _rotate_around_pivot(m.vertices, sh_pivot, fore_rot)
+        dy = y_sign * 0.52 - float(seg_meshes[f"{side}_upper"].vertices[:, 1].mean())
+        for part in ["upper", "lower", "foot"]:
+            seg_meshes[f"{side}_{part}"].vertices[:, 1] += dy
+        z_foot_min = float(seg_meshes[f"{side}_foot"].vertices[:, 2].min())
+        seg_meshes[f"{side}_foot"].vertices[:, 2] -= z_foot_min
+        seg_meshes[f"{side}_lower"].vertices[:, 2] -= 0.65 * z_foot_min
+        seg_meshes[f"{side}_upper"].vertices[:, 2] -= 0.25 * z_foot_min
+
+    # Body origins (joint pivots in world frame)
+    body_origins_world: dict[str, np.ndarray] = {
+        "pelvis": seg_meshes["pelvis"].vertices.mean(axis=0),
+        "torso": np.array([0.25, 0.0, 2.00], dtype=np.float64),
+        "neck_head_frill": cervical_pivot,
+        "tail_1": tail_pivot,
+        "tail_2": np.array([seg_meshes["tail_1"].vertices[:, 0].min(), 0.0, float(seg_meshes["tail_1"].vertices[:, 2].mean())]),
+        "tail_3": np.array([seg_meshes["tail_2"].vertices[:, 0].min(), 0.0, float(seg_meshes["tail_2"].vertices[:, 2].mean())]),
+    }
     for prefix in ["hl", "hr", "fl", "fr"]:
         u_m = seg_meshes[f"{prefix}_upper"]
         l_m = seg_meshes[f"{prefix}_lower"]
         f_m = seg_meshes[f"{prefix}_foot"]
-
-        # Current foot bottom in world Z
-        z_foot_min = float(f_m.vertices[:, 2].min())
-        # Shift foot so z_min == 0.000, and gently bridge lower/upper between socket and foot
-        socket_z = float(u_m.vertices[:, 2].max())
-        foot_h = float(f_m.vertices[:, 2].max() - z_foot_min)
-
-        # Target symmetrical Y for stability without detaching from body
-        y_sign = 1.0 if "l" in prefix else -1.0
-        target_y = y_sign * (0.55 if prefix.startswith("h") else 0.62)
-        cur_y = float(u_m.vertices[:, 1].mean())
-        dy = target_y - cur_y
-        for m in (u_m, l_m, f_m):
-            m.vertices[:, 1] += dy
-
-        # Shift foot cleanly to z = 0
-        f_m.vertices[:, 2] -= z_foot_min
-        # Interpolate lower and upper Z smoothly so there are zero gaps between socket_z and foot_top
-        if abs(z_foot_min) > 1e-4:
-            for m, w in [(l_m, 0.65), (u_m, 0.25)]:
-                m.vertices[:, 2] -= w * z_foot_min
-
-        hip_x = float(u_m.vertices[:, 0].mean())
-        limb_origins[f"{prefix}_upper"] = np.array([hip_x, target_y, float(u_m.vertices[:, 2].max())], dtype=np.float64)
-        limb_origins[f"{prefix}_lower"] = np.array([hip_x, target_y, float(l_m.vertices[:, 2].max())], dtype=np.float64)
-        limb_origins[f"{prefix}_foot"] = np.array([float(f_m.vertices[:, 0].mean()), target_y, max(foot_h, 0.35)], dtype=np.float64)
-
-    body_origins_world: dict[str, np.ndarray] = {
-        "pelvis": pelvis_origin,
-        "torso": torso_origin,
-        "neck_head_frill": neck_origin,
-        "tail_1": tail_1_origin,
-        "tail_2": tail_2_origin,
-        "tail_3": tail_3_origin,
-        **limb_origins,
-    }
+        body_origins_world[f"{prefix}_upper"] = np.array([float(u_m.vertices[:, 0].mean()), float(u_m.vertices[:, 1].mean()), float(u_m.vertices[:, 2].max())])
+        body_origins_world[f"{prefix}_lower"] = np.array([float(l_m.vertices[:, 0].mean()), float(l_m.vertices[:, 1].mean()), float(l_m.vertices[:, 2].max())])
+        body_origins_world[f"{prefix}_foot"] = np.array([float(f_m.vertices[:, 0].mean()), float(f_m.vertices[:, 1].mean()), float(f_m.vertices[:, 2].max())])
 
     combined_standing = trimesh.util.concatenate(list(seg_meshes.values()))
     combined_path = out_dir / "triceratops_standing_skeleton.ply"
@@ -275,16 +235,16 @@ def segment_and_repose(
     }
     meta_path = out_dir / "rig_metadata.json"
     meta_path.write_text(json.dumps(metadata, indent=2))
-    print(f"Segmented 18 bodies (continuous FK repose) -> {meshes_dir}")
+    print(f"Segmented 18 bodies from Smithsonian Triceratops -> {meshes_dir}")
     print(f"Exported standing skeleton -> {combined_path}")
     return metadata
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Segment and continuously repose Triceratops skeleton to standing pose.")
-    parser.add_argument("--mesh", type=Path, default=Path("outputs/dino_showcase.glb"))
+    parser = argparse.ArgumentParser(description="Segment and repose Smithsonian Triceratops to standing pose.")
+    parser.add_argument("--mesh", type=Path, default=Path("dino_rl/assets/triceratops_smithsonian.glb"))
     parser.add_argument("--out-dir", type=Path, default=Path("dino_rl/assets"))
-    parser.add_argument("--scale", type=float, default=DEFAULT_SCALE)
+    parser.add_argument("--scale", type=float, default=1.0)
     args = parser.parse_args()
     segment_and_repose(args.mesh, args.out_dir, scale=args.scale)
 
