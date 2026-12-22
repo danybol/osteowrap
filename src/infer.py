@@ -52,7 +52,7 @@ def infer_mesh(
     ckpt_path: Path,
     out_ply: Path,
     out_png: Path,
-    grid_res: int = 64,
+    grid_res: int = 144,
     arch: str = "transformer",
     clade: str = "unknown",
     traits: dict[str, str] | None = None,
@@ -125,7 +125,7 @@ def main() -> None:
     parser.add_argument("--traits-preset", choices=["none", "triceratops"], default="none")
     parser.add_argument("--out-ply", default="outputs/dino_envelope.ply")
     parser.add_argument("--out-png", default="outputs/dino_side_by_side.png")
-    parser.add_argument("--grid-res", type=int, default=64)
+    parser.add_argument("--grid-res", type=int, default=144)
     args = parser.parse_args()
     traits = {k: "unknown" for k in TRAIT_KEYS}
     if args.traits_preset == "triceratops":
