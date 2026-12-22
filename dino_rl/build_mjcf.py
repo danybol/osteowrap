@@ -182,7 +182,7 @@ def build_mjcf(rig_dir: Path, out_xml: Path) -> Path:
             )
         elif "upper" in name or "lower" in name:
             rad = max(min(half[0], half[1]), 0.12)
-            hz = min(max(half[2] * 0.55, 0.12), 0.28)
+            hz = min(max(half[2] * 0.45, 0.10), 0.20)
             ET.SubElement(
                 body,
                 "geom",
