@@ -228,12 +228,19 @@ def render_val_comparison(
             bone_in = torch.from_numpy(
                 np.concatenate([npz["bone_points"], npz["bone_normals"]], axis=-1)
             ).unsqueeze(0).to(device)
+            c_id = int(npz["clade_id"]) if "clade_id" in npz else 0
+            t_ids = npz["trait_ids"].astype(np.int64) if "trait_ids" in npz else np.zeros(5, dtype=np.int64)
+            clade_in = torch.tensor([c_id], dtype=torch.long, device=device)
+            trait_in = torch.from_numpy(t_ids).unsqueeze(0).to(device)
 
         preds = []
         with torch.no_grad():
             for i in range(0, len(grid_pts), 4096):
                 c = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
-                preds.append(model(bone_in, c).squeeze(0).cpu().numpy())
+                if arch == "transformer":
+                    preds.append(model(bone_in, c, clade_ids=clade_in, trait_ids=trait_in).squeeze(0).cpu().numpy())
+                else:
+                    preds.append(model(bone_in, c).squeeze(0).cpu().numpy())
         sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
         if sdf_grid.min() < 0.0 < sdf_grid.max():
             level = 0.0
