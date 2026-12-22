@@ -13,6 +13,7 @@ from skimage.measure import marching_cubes
 import torch
 import trimesh
 
+from src.data.traits import TRAIT_KEYS, encode_traits
 from src.model.network import OsteoWrapNet
 from src.model.transformer import CLADE_TO_ID, CrossAttentionSDFTransformer
 
@@ -54,6 +55,7 @@ def infer_mesh(
     grid_res: int = 64,
     arch: str = "transformer",
     clade: str = "unknown",
+    traits: dict[str, str] | None = None,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bone_mesh = trimesh.load(mesh_path, force="mesh")
@@ -68,6 +70,7 @@ def infer_mesh(
     b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
     clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
+    trait_ids = torch.tensor([encode_traits(traits)], dtype=torch.long, device=device)
 
     model: torch.nn.Module = (
         CrossAttentionSDFTransformer().to(device) if arch == "transformer" else OsteoWrapNet().to(device)
@@ -85,7 +88,7 @@ def infer_mesh(
         for i in range(0, len(pts), 4096):
             chunk = torch.from_numpy(pts[i : i + 4096]).unsqueeze(0).to(device)
             if arch == "transformer":
-                preds.append(model(bone_in, chunk, clade_ids=clade_id).squeeze(0).cpu().numpy())
+                preds.append(model(bone_in, chunk, clade_ids=clade_id, trait_ids=trait_ids).squeeze(0).cpu().numpy())
             else:
                 preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
@@ -102,7 +105,9 @@ def infer_mesh(
     env_mesh = trimesh.Trimesh(vertices=verts_world, faces=faces, process=True)
     out_ply.parent.mkdir(parents=True, exist_ok=True)
     env_mesh.export(out_ply)
-    render_side_by_side(bone_mesh, env_mesh, out_png, title=f"{mesh_path.stem} ({clade})")
+    trait_desc = ", ".join(f"{k}={v}" for k, v in (traits or {}).items() if v != "unknown")
+    subtitle = f"{clade}; {trait_desc}" if trait_desc else clade
+    render_side_by_side(bone_mesh, env_mesh, out_png, title=f"{mesh_path.stem} ({subtitle})")
     print(f"Exported {out_ply} and {out_png}")
 
 
@@ -112,11 +117,44 @@ def main() -> None:
     parser.add_argument("--ckpt", required=True)
     parser.add_argument("--arch", choices=["pointnet", "transformer"], default="transformer")
     parser.add_argument("--clade", default="unknown", help="Clade prior: unknown, aves, crocodylia, squamata, amphibia")
+    parser.add_argument("--habitat", default="unknown")
+    parser.add_argument("--climate", default="unknown")
+    parser.add_argument("--diet", default="unknown")
+    parser.add_argument("--posture", default="unknown")
+    parser.add_argument("--size-tier", default="unknown")
+    parser.add_argument("--traits-preset", choices=["none", "triceratops"], default="none")
     parser.add_argument("--out-ply", default="outputs/dino_envelope.ply")
     parser.add_argument("--out-png", default="outputs/dino_side_by_side.png")
     parser.add_argument("--grid-res", type=int, default=64)
     args = parser.parse_args()
-    infer_mesh(Path(args.mesh), Path(args.ckpt), Path(args.out_ply), Path(args.out_png), args.grid_res, args.arch, args.clade)
+    traits = {k: "unknown" for k in TRAIT_KEYS}
+    if args.traits_preset == "triceratops":
+        traits = {
+            "habitat": "terrestrial",
+            "climate": "temperate",
+            "diet": "herbivore",
+            "posture": "quadruped",
+            "size_tier": "giant",
+        }
+    for k, val in [
+        ("habitat", args.habitat),
+        ("climate", args.climate),
+        ("diet", args.diet),
+        ("posture", args.posture),
+        ("size_tier", args.size_tier),
+    ]:
+        if val != "unknown":
+            traits[k] = val
+    infer_mesh(
+        Path(args.mesh),
+        Path(args.ckpt),
+        Path(args.out_ply),
+        Path(args.out_png),
+        args.grid_res,
+        args.arch,
+        args.clade,
+        traits=traits,
+    )
 
 
 if __name__ == "__main__":

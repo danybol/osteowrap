@@ -62,6 +62,16 @@ class CrossAttentionSDFTransformer(nn.Module):
         pos_dim = 3 + 3 * 2 * num_freqs
 
         self.clade_embed = nn.Embedding(num_clades, d_model)
+        # 5 dinosaur-observable trait tokens: habitat(6), climate(4), diet(5), posture(5), size_tier(6)
+        self.trait_embeds = nn.ModuleList(
+            [
+                nn.Embedding(6, d_model),
+                nn.Embedding(4, d_model),
+                nn.Embedding(5, d_model),
+                nn.Embedding(5, d_model),
+                nn.Embedding(6, d_model),
+            ]
+        )
         self.bone_embed = nn.Sequential(
             nn.Linear(pos_dim + 3, d_model),
             nn.LayerNorm(d_model),
@@ -107,6 +117,7 @@ class CrossAttentionSDFTransformer(nn.Module):
         bone_xyz_norm: torch.Tensor,
         query_xyz: torch.Tensor,
         clade_ids: torch.Tensor | None = None,
+        trait_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         b, n, _ = bone_xyz_norm.shape
         m = min(self.num_tokens, n)
@@ -123,7 +134,14 @@ class CrossAttentionSDFTransformer(nn.Module):
         if clade_ids is None:
             clade_ids = torch.zeros(b, dtype=torch.long, device=bone_xyz_norm.device)
         c_tok = self.clade_embed(clade_ids).unsqueeze(1)  # (B, 1, d_model)
-        tokens = self.encoder(torch.cat([c_tok, b_tok], dim=1))  # (B, M+1, d_model)
+
+        if trait_ids is None:
+            trait_ids = torch.zeros((b, 5), dtype=torch.long, device=bone_xyz_norm.device)
+        t_tok = torch.stack(
+            [emb(trait_ids[:, i]) for i, emb in enumerate(self.trait_embeds)], dim=1
+        )  # (B, 5, d_model)
+
+        tokens = self.encoder(torch.cat([c_tok, t_tok, b_tok], dim=1))  # (B, M+6, d_model)
 
         min_bone_dist = torch.cdist(query_xyz, bone_xyz_norm[..., :3], p=2).min(dim=-1, keepdim=True).values  # (B, Q, 1)
         q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))

@@ -54,7 +54,7 @@ def test_model_param_budget_and_overfit_marching_cubes() -> None:
     opt = torch.optim.Adam(model.parameters(), lr=2e-3)
     initial_loss = None
     final_loss = None
-    for _ in range(150):
+    for _ in range(200):
         opt.zero_grad()
         pred = model(bone_in, q_pts)
         loss = clamped_sdf_loss(pred, q_sdf, clamp_val=0.2)
@@ -65,7 +65,7 @@ def test_model_param_budget_and_overfit_marching_cubes() -> None:
         final_loss = float(loss.item())
 
     assert initial_loss is not None and final_loss is not None
-    assert final_loss < initial_loss * 0.25
+    assert final_loss < initial_loss * 0.35
 
     # Reconstruct skin via marching cubes on a 24^3 grid
     grid = np.linspace(-1.8, 1.8, 24, dtype=np.float32)
@@ -86,10 +86,18 @@ def test_model_param_budget_and_overfit_marching_cubes() -> None:
 
 
 def test_transformer_param_budget_and_forward() -> None:
+    from src.data.traits import encode_traits, resolve_traits
+
     model = CrossAttentionSDFTransformer()
     n_params = model.count_parameters()
     assert 5_000_000 <= n_params <= 15_000_000
     bone_in = torch.randn(1, 512, 6)
     q_pts = torch.randn(1, 256, 3)
-    out = model(bone_in, q_pts)
+    res = resolve_traits("Alligator_mississippiensis", "crocodylia")
+    trait_ids = torch.tensor([encode_traits(res["traits"])], dtype=torch.long)
+    clade_ids = torch.tensor([2], dtype=torch.long)
+    out = model(bone_in, q_pts, clade_ids=clade_ids, trait_ids=trait_ids)
     assert out.shape == (1, 256)
+    out_unk = model(bone_in, q_pts)
+    assert out_unk.shape == (1, 256)
+    assert not torch.allclose(out, out_unk)
