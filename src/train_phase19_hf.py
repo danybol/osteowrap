@@ -31,6 +31,7 @@ from torch.utils.data import DataLoader, Dataset
 from src.model.cvae_sdf import CVAEEikonalSDF
 from src.model.geometry import generate_genus0_outer_hull, sinkhorn_ot_match
 from src.model.hull_flow import HullToSkinFlowNet
+from src.model.hybrid_sdf import HybridHullEikonalSDF
 from src.model.losses import chamfer_distance, clamped_sdf_loss, eikonal_loss, kl_divergence_gaussians
 
 
@@ -121,9 +122,11 @@ def train_cvae_sdf(
     epochs: int,
     lr: float,
     smoke_test: bool,
+    hybrid: bool = False,
 ):
-    model = CVAEEikonalSDF().to(device)
-    print(f"Arch=cvae_sdf | Params={model.count_parameters():,}")
+    model = HybridHullEikonalSDF().to(device) if hybrid else CVAEEikonalSDF().to(device)
+    arch_label = "hybrid_sdf" if hybrid else "cvae_sdf"
+    print(f"Arch={arch_label} | Params={model.count_parameters():,}")
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
@@ -135,7 +138,8 @@ def train_cvae_sdf(
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
-        kl_w = 0.01 * min(1.0, epoch / 15.0)
+        kl_w = (0.002 if hybrid else 0.01) * min(1.0, epoch / 15.0)
+        under_w = 1.35 if hybrid else 1.0
 
         for bone_in, q_pts, q_sdf, skin_pts, _, clade_id, trait_id in train_loader:
             bone_in = bone_in.to(device)
@@ -156,7 +160,7 @@ def train_cvae_sdf(
                 sample_z=True,
                 return_stats=True,
             )
-            l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub)
+            l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub, under_weight=under_w)
             l_eik = eikonal_loss(pred_sdf, q_sub)
             l_kl = kl_divergence_gaussians(ctx["post_mu"], ctx["post_logvar"], ctx["prior_mu"], ctx["prior_logvar"])
             loss = l_sdf + 0.05 * l_eik + kl_w * l_kl
@@ -311,7 +315,7 @@ def train_hull_flow(
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--arch", choices=["cvae_sdf", "hull_flow"], required=True)
+    parser.add_argument("--arch", choices=["cvae_sdf", "hull_flow", "hybrid_sdf"], required=True)
     parser.add_argument("--dataset-dir", default="data/dataset")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
@@ -340,8 +344,11 @@ def main() -> None:
     t0 = time.time()
     epochs = 20 if args.smoke_test else args.epochs
     if args.arch == "cvae_sdf":
-        model, best_val = train_cvae_sdf(train_loader, val_loader, device, epochs, args.lr, args.smoke_test)
+        model, best_val = train_cvae_sdf(train_loader, val_loader, device, epochs, args.lr, args.smoke_test, hybrid=False)
         prefix = "osteowrap-cvae-sdf"
+    elif args.arch == "hybrid_sdf":
+        model, best_val = train_cvae_sdf(train_loader, val_loader, device, epochs, args.lr, args.smoke_test, hybrid=True)
+        prefix = "osteowrap-hybrid-sdf"
     else:
         model, best_val = train_hull_flow(train_loader, val_loader, device, epochs, args.lr, args.smoke_test)
         prefix = "osteowrap-hull-flow"

@@ -98,3 +98,56 @@ def sinkhorn_ot_match(
     log_pi = K + u.unsqueeze(2) + v.unsqueeze(1)  # (B, N, M)
     row_weights = torch.exp(log_pi - torch.logsumexp(log_pi, dim=2, keepdim=True))
     return torch.bmm(row_weights, x1)
+
+
+def compute_bridged_sdf_rms(
+    bone_xyz_rms: torch.Tensor,
+    query_xyz_rms: torch.Tensor,
+    grid_res: int = 48,
+    close_iters: int = 1,
+    extent: float = 2.6,
+) -> torch.Tensor:
+    """Fast GPU-native morphological-close bridged bone SDF (B, Q, 1) in RMS-normalized space."""
+    import torch.nn.functional as F
+
+    b, _, _ = bone_xyz_rms.shape
+    device = bone_xyz_rms.device
+    dtype = bone_xyz_rms.dtype
+
+    # Map [-extent, extent] -> [0, grid_res - 1]
+    coords = ((bone_xyz_rms + extent) / (2.0 * extent) * (grid_res - 1)).long().clamp(0, grid_res - 1)
+    occ = torch.zeros((b, 1, grid_res, grid_res, grid_res), device=device, dtype=dtype)
+    b_idx = torch.arange(b, device=device)[:, None]
+    occ[b_idx, 0, coords[..., 0], coords[..., 1], coords[..., 2]] = 1.0
+
+    # Morphological closing: dilate then erode
+    for _ in range(close_iters):
+        occ = F.max_pool3d(occ, kernel_size=3, stride=1, padding=1)
+    for _ in range(close_iters):
+        occ = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
+
+    # Identify boundary voxels (occ > 0.5 and 6-neighbor min < 0.5)
+    eroded = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
+    boundary = (occ > 0.5) & (eroded < 0.5)
+
+    # Sample query occupancy via trilinear grid_sample (note: grid_sample expects (z, y, x) order!)
+    q_grid = (query_xyz_rms / extent).clamp(-1.0, 1.0)[..., [2, 1, 0]].view(b, 1, 1, -1, 3)
+    q_occ = F.grid_sample(occ, q_grid, mode="bilinear", padding_mode="zeros", align_corners=True).view(b, -1)
+
+    out_dists = []
+    step_sz = (2.0 * extent) / (grid_res - 1)
+    for i in range(b):
+        nz = torch.nonzero(boundary[i, 0], as_tuple=False)  # (K, 3)
+        if nz.shape[0] == 0:
+            d = torch.cdist(query_xyz_rms[i], bone_xyz_rms[i], p=2).min(dim=-1).values
+        else:
+            if nz.shape[0] > 4096:
+                perm = torch.randperm(nz.shape[0], device=device)[:4096]
+                nz = nz[perm]
+            surf_pts = (nz.to(dtype) * step_sz) - extent
+            d = torch.cdist(query_xyz_rms[i], surf_pts, p=2).min(dim=-1).values
+        signed_d = torch.where(q_occ[i] > 0.5, -d, d)
+        out_dists.append(signed_d)
+
+    return torch.stack(out_dists, dim=0).unsqueeze(-1)
+

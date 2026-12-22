@@ -17,6 +17,7 @@ import trimesh
 
 from src.model.cvae_sdf import CVAEEikonalSDF
 from src.model.hull_flow import HullToSkinFlowNet
+from src.model.hybrid_sdf import HybridHullEikonalSDF
 from src.model.losses import chamfer_distance
 from src.model.transformer import CrossAttentionSDFTransformer
 
@@ -125,7 +126,7 @@ def evaluate_model(
                         for i in range(0, q_t.shape[1], 4096)
                     ]
                 )
-            elif arch_name == "cvae_sdf":
+            elif arch_name in ("cvae_sdf", "hybrid_sdf"):
                 ctx = model.encode_context(b_in, clade_ids=c_t, trait_ids=t_t, sample_z=False)
                 pred_mesh = _extract_mc_mesh(
                     lambda pts_np: model.decode_queries(ctx, torch.from_numpy(pts_np).unsqueeze(0).to(device))
@@ -236,6 +237,7 @@ def main() -> None:
         ("transformer", CrossAttentionSDFTransformer(), "osteowrap-transformer-mvp.pt"),
         ("cvae_sdf", CVAEEikonalSDF(), "osteowrap-cvae-sdf-mvp.pt"),
         ("hull_flow", HullToSkinFlowNet(), "osteowrap-hull-flow-mvp.pt"),
+        ("hybrid_sdf", HybridHullEikonalSDF(), "osteowrap-hybrid-sdf-mvp.pt"),
     ]
 
     results = []
