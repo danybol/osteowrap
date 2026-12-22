@@ -13,14 +13,7 @@
 
 | Task ID | Phase | Status | Gate / Notes |
 | :--- | :--- | :--- | :--- |
-| `OST-001` | Phase 1: Data & QC | **DONE** | 11 paired `bone.ply`/`skin.ply` archosaur specimens extracted (9 train, 2 val `.npz`). |
-| `OST-002` | Phase 2: Local Overfit Test | **DONE** | `pytest -v` passed (3/3). |
-| `OST-003` | Phase 3: HF Jobs Smoke Test | **DONE** | HF Job `6b2a7447b24e6835cb5f81ad` passed `--smoke-test`. |
-| `OST-004` | Phase 4: MVP Training Run | **DONE** | HF Job `6b2a7513b24e6835cb5f8344`: Val Chamfer `0.14883` vs `0.21456` baseline (9/2 split). |
-| `OST-005` | Phase 5: Dinosaur Inference | **DONE** | Zero-shot inference on *T. rex* rib + full Smithsonian *Triceratops* (`dino_showcase.png`, `.gif`, `.glb`, `.html`). |
-| `OST-006` | Phase 6: Transformer Comparison | **DONE** | Initial unbounded Transformer (`10.67M` params): `best_val=0.01418`, Val Chamfer `1.14887`. |
-| `OST-007` | Phase 7: Dataset Expansion | **DONE** | Expanded to 19 paired archosaur specimens (15/4 split). |
-| `OST-008` | Phase 8: Bounded Transformer | **DONE** | HF Job `6b2a7a50b24e6835cb5f8ae0`: `0.45*sigmoid` bound dropped Val Chamfer to `0.15818` vs `0.18355` baseline. |
-| `OST-007-VIZ` | Phase 7: Friendly Visualization | **DONE** | `src/visualize.py` + `--val-compare` standard sanity check. |
-| `OST-009` | Phase 9: Clean CT & Jar Filter | **DONE** | Rejected 5 CT jar/container artifacts; built clean **31 train / 8 val** dataset (`Squamata`, `Amphibia`, `Aves`, `Crocodylia`). |
-| `OST-010` | Phase 10: Clean Tetrapod Training | **IN_PROGRESS** | Detached HF Job `6b2a8996b24e6835cb5f9c89` running on `a10g-small` (`31/8` clean split). |
+| `OST-001`..`OST-008` | Phases 1–8 | **DONE** | MVP pipeline, visualization, bounded Cross-Attention Transformer (`Val Chamfer 0.15818` on 15/4). |
+| `OST-009` | Phase 9: Clean CT & Jar Filter | **DONE** | Rejected 5 CT jar/container artifacts; built clean **31 train / 8 val** dataset. |
+| `OST-010` | Phase 10: Clean Tetrapod Training | **DONE** | HF Job `6b2a8996b24e6835cb5f9c89` (`222.1s`): **Val Chamfer `0.08462`** vs `0.19935` baseline (-57.6%). `--val-compare` sanity check uploaded to Drive `outputs/`. |
+| `OST-011` | Phase 11: Broad Tetrapod Expansion | **IN_PROGRESS** | Expanding MorphoSource pool to 65 specimens (*Squamata*, *Amphibia*, *Testudines*, *Mammalia*) with strict *Aves*/*Crocodylia* val holdout. |
