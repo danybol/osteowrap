@@ -1,0 +1,365 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "torch>=2.1",
+#   "numpy>=1.24",
+#   "scipy>=1.11",
+#   "scikit-image>=0.22",
+#   "trimesh>=4.0",
+#   "huggingface-hub>=0.24",
+#   "pyyaml>=6.0",
+#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@phase19/arch-comparison",
+# ]
+# ///
+"""Phase 19 HF Jobs training script for Track A (cvae_sdf) and Track B (hull_flow)."""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import random
+import time
+
+from huggingface_hub import HfApi, snapshot_download
+import numpy as np
+from skimage.measure import marching_cubes
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from src.model.cvae_sdf import CVAEEikonalSDF
+from src.model.geometry import generate_genus0_outer_hull, sinkhorn_ot_match
+from src.model.hull_flow import HullToSkinFlowNet
+from src.model.losses import chamfer_distance, clamped_sdf_loss, eikonal_loss, kl_divergence_gaussians
+
+
+class Phase19Dataset(Dataset):
+    """Loads .npz specimens with near-surface GT skin points and precomputed genus-0 outer hull."""
+
+    def __init__(
+        self,
+        split_dir: Path,
+        augment: bool = False,
+        n_skin_pts: int = 1024,
+        hull_subdiv: int = 4,
+        smoke_limit: int | None = None,
+    ) -> None:
+        self.files = sorted(split_dir.glob("*.npz"))
+        if smoke_limit:
+            self.files = self.files[:smoke_limit]
+        self.augment = augment
+        self.n_skin_pts = n_skin_pts
+        self.hull_subdiv = hull_subdiv
+
+    def __len__(self) -> int:
+        return len(self.files)
+
+    def __getitem__(self, idx: int):
+        with np.load(self.files[idx]) as data:
+            b_pts = data["bone_points"].astype(np.float32)
+            b_nrm = data["bone_normals"].astype(np.float32)
+            q_pts = data["query_points"].astype(np.float32)
+            q_sdf = data["query_sdf"].astype(np.float32)
+            clade_id = int(data["clade_id"]) if "clade_id" in data else 0
+            trait_ids = data["trait_ids"].astype(np.int64) if "trait_ids" in data else np.zeros(5, dtype=np.int64)
+
+        # Extract near-surface GT skin points for CVAE posterior & Hull-Flow OT
+        surf_mask = np.abs(q_sdf) < 0.045
+        if surf_mask.sum() < 64:
+            order = np.argsort(np.abs(q_sdf))[:256]
+            skin_pool = q_pts[order]
+        else:
+            skin_pool = q_pts[surf_mask]
+
+        sel = np.random.choice(len(skin_pool), size=self.n_skin_pts, replace=len(skin_pool) < self.n_skin_pts)
+        skin_pts = skin_pool[sel].astype(np.float32)
+
+        if self.augment:
+            # Random Z-axis rotation
+            theta = random.uniform(0, 2 * np.pi)
+            c, s = np.cos(theta), np.sin(theta)
+            rot = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]], dtype=np.float32)
+            b_pts = b_pts @ rot.T
+            b_nrm = b_nrm @ rot.T
+            q_pts = q_pts @ rot.T
+            skin_pts = skin_pts @ rot.T
+            # Optional bilateral X-mirror symmetry (50%)
+            if random.random() < 0.5:
+                b_pts[:, 0] *= -1.0
+                b_nrm[:, 0] *= -1.0
+                q_pts[:, 0] *= -1.0
+                skin_pts[:, 0] *= -1.0
+
+        hull = generate_genus0_outer_hull(b_pts, subdivisions=self.hull_subdiv, margin=0.28)
+        hull_verts = hull.vertices.astype(np.float32)
+        bone_in = np.concatenate([b_pts, b_nrm], axis=-1)
+
+        return (
+            torch.from_numpy(bone_in),
+            torch.from_numpy(q_pts),
+            torch.from_numpy(q_sdf),
+            torch.from_numpy(skin_pts),
+            torch.from_numpy(hull_verts),
+            torch.tensor(clade_id, dtype=torch.long),
+            torch.from_numpy(trait_ids),
+        )
+
+
+def _apply_dropout(clade_id: torch.Tensor, trait_id: torch.Tensor, p: float = 0.30):
+    drop_c = torch.rand_like(clade_id.float()) < p
+    clade_in = torch.where(drop_c, torch.zeros_like(clade_id), clade_id)
+    drop_t = torch.rand_like(trait_id.float()) < p
+    trait_in = torch.where(drop_t, torch.zeros_like(trait_id), trait_id)
+    return clade_in, trait_in
+
+
+def train_cvae_sdf(
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    lr: float,
+    smoke_test: bool,
+):
+    model = CVAEEikonalSDF().to(device)
+    print(f"Arch=cvae_sdf | Params={model.count_parameters():,}")
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+    best_val = float("inf")
+    best_state = None
+    max_steps = 20 if smoke_test else None
+    step = 0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss = 0.0
+        kl_w = 0.01 * min(1.0, epoch / 15.0)
+
+        for bone_in, q_pts, q_sdf, skin_pts, _, clade_id, trait_id in train_loader:
+            bone_in = bone_in.to(device)
+            # Subsample 2048 query points per batch for fast Eikonal autograd
+            idx = torch.randperm(q_pts.shape[1])[:2048]
+            q_sub = q_pts[:, idx].to(device).requires_grad_(True)
+            sdf_sub = q_sdf[:, idx].to(device)
+            skin_pts = skin_pts.to(device)
+            clade_in, trait_in = _apply_dropout(clade_id.to(device), trait_id.to(device))
+
+            opt.zero_grad()
+            pred_sdf, ctx = model(
+                bone_in,
+                q_sub,
+                clade_ids=clade_in,
+                trait_ids=trait_in,
+                skin_pts=skin_pts,
+                sample_z=True,
+                return_stats=True,
+            )
+            l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub)
+            l_eik = eikonal_loss(pred_sdf, q_sub)
+            l_kl = kl_divergence_gaussians(ctx["post_mu"], ctx["post_logvar"], ctx["prior_mu"], ctx["prior_logvar"])
+            loss = l_sdf + 0.05 * l_eik + kl_w * l_kl
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+            total_loss += float(loss.item())
+            step += 1
+            if max_steps and step >= max_steps:
+                break
+
+        scheduler.step()
+        model.eval()
+        val_loss = 0.0
+        with torch.no_grad():
+            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id in val_loader:
+                pred = model(
+                    bone_in.to(device),
+                    q_pts.to(device),
+                    clade_ids=clade_id.to(device),
+                    trait_ids=trait_id.to(device),
+                    sample_z=False,
+                )
+                val_loss += float(clamped_sdf_loss(pred, q_sdf.to(device)).item())
+        val_loss /= max(1, len(val_loader))
+        if val_loss < best_val:
+            best_val = val_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        print(f"Epoch {epoch:03d} | train={total_loss/max(1,len(train_loader)):.5f} | val_sdf={val_loss:.5f}")
+        if max_steps and step >= max_steps:
+            break
+
+    if best_state is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
+    # Eval Val Chamfer
+    model.eval()
+    grid_res = 40
+    g = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
+    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    step_sz = (g[-1] - g[0]) / (grid_res - 1)
+    cds = []
+    with torch.no_grad():
+        for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id in val_loader:
+            gt_mask = q_sdf.squeeze(0).abs() < 0.045
+            if gt_mask.sum() < 50:
+                continue
+            gt_surf = q_pts.squeeze(0)[gt_mask].to(device)
+            ctx = model.encode_context(
+                bone_in.to(device),
+                clade_ids=clade_id.to(device),
+                trait_ids=trait_id.to(device),
+                sample_z=False,
+            )
+            preds = []
+            for i in range(0, len(grid_pts), 4096):
+                c = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
+                preds.append(model.decode_queries(ctx, c).squeeze(0).cpu().numpy())
+            m_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
+            if m_grid.min() < 0.0 < m_grid.max():
+                mv, _, _, _ = marching_cubes(m_grid, level=0.0)
+                mv_t = torch.from_numpy((mv * step_sz + g[0]).astype(np.float32)).to(device)
+                cds.append(float(chamfer_distance(mv_t.unsqueeze(0), gt_surf.unsqueeze(0)).item()))
+    if cds:
+        print(f"Val Chamfer Distance (cvae_sdf) = {np.mean(cds):.5f} (n={len(cds)})")
+    return model, best_val
+
+
+def train_hull_flow(
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    lr: float,
+    smoke_test: bool,
+):
+    model = HullToSkinFlowNet().to(device)
+    print(f"Arch=hull_flow | Params={model.count_parameters():,}")
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+    best_val = float("inf")
+    best_state = None
+    max_steps = 20 if smoke_test else None
+    step = 0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss = 0.0
+        for bone_in, _, _, skin_pts, hull_verts, clade_id, trait_id in train_loader:
+            bone_in = bone_in.to(device)
+            skin_pts = skin_pts.to(device)
+            hull_verts = hull_verts.to(device)
+            # Subsample 1024 hull verts for fast Sinkhorn OT
+            h_idx = torch.randperm(hull_verts.shape[1], device=device)[:1024]
+            x0 = hull_verts[:, h_idx]
+            with torch.no_grad():
+                x1 = sinkhorn_ot_match(x0, skin_pts)
+
+            b = x0.shape[0]
+            t = torch.rand(b, device=device)
+            t_view = t.view(b, 1, 1)
+            x_t = (1.0 - t_view) * x0 + t_view * x1
+            u_t = x1 - x0
+
+            clade_in, trait_in = _apply_dropout(clade_id.to(device), trait_id.to(device))
+            opt.zero_grad()
+            v_pred = model(bone_in, x_t, t, clade_ids=clade_in, trait_ids=trait_in)
+            loss = F.smooth_l1_loss(v_pred, u_t, beta=0.05)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+            total_loss += float(loss.item())
+            step += 1
+            if max_steps and step >= max_steps:
+                break
+
+        scheduler.step()
+        model.eval()
+        cds = []
+        with torch.no_grad():
+            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id in val_loader:
+                gt_mask = q_sdf.squeeze(0).abs() < 0.045
+                if gt_mask.sum() < 50:
+                    continue
+                gt_surf = q_pts.squeeze(0)[gt_mask].to(device)
+                meshes = model.deform_hull(
+                    bone_in.to(device),
+                    clade_ids=clade_id.to(device),
+                    trait_ids=trait_id.to(device),
+                    subdivisions=4,
+                    steps=12,
+                )
+                pred_v = torch.from_numpy(meshes[0].vertices.astype(np.float32)).to(device)
+                cds.append(float(chamfer_distance(pred_v.unsqueeze(0), gt_surf.unsqueeze(0)).item()))
+        val_cd = float(np.mean(cds)) if cds else float("inf")
+        if val_cd < best_val:
+            best_val = val_cd
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        print(f"Epoch {epoch:03d} | train_flow={total_loss/max(1,len(train_loader)):.5f} | val_chamfer={val_cd:.5f}")
+        if max_steps and step >= max_steps:
+            break
+
+    if best_state is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+    print(f"Val Chamfer Distance (hull_flow) = {best_val:.5f}")
+    return model, best_val
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--arch", choices=["cvae_sdf", "hull_flow"], required=True)
+    parser.add_argument("--dataset-dir", default="data/dataset")
+    parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
+    parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
+    parser.add_argument("--epochs", type=int, default=60)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--out-dir", default="outputs/checkpoints")
+    args = parser.parse_args()
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    ds_dir = Path(args.dataset_dir)
+    if args.hf_dataset and not ds_dir.exists():
+        dl_dir = snapshot_download(
+            repo_id=args.hf_dataset,
+            repo_type="dataset",
+            token=os.environ.get("HF_TOKEN"),
+        )
+        ds_dir = Path(dl_dir)
+
+    train_ds = Phase19Dataset(ds_dir / "train", augment=True, smoke_limit=2 if args.smoke_test else None)
+    val_ds = Phase19Dataset(ds_dir / "val", augment=False, smoke_limit=1 if args.smoke_test else None)
+    train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
+
+    t0 = time.time()
+    epochs = 20 if args.smoke_test else args.epochs
+    if args.arch == "cvae_sdf":
+        model, best_val = train_cvae_sdf(train_loader, val_loader, device, epochs, args.lr, args.smoke_test)
+        prefix = "osteowrap-cvae-sdf"
+    else:
+        model, best_val = train_hull_flow(train_loader, val_loader, device, epochs, args.lr, args.smoke_test)
+        prefix = "osteowrap-hull-flow"
+
+    elapsed = time.time() - t0
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_name = f"{prefix}-smoke.pt" if args.smoke_test else f"{prefix}-mvp.pt"
+    ckpt_path = out_dir / ckpt_name
+    torch.save({"model_state_dict": model.state_dict(), "arch": args.arch, "best_val": best_val}, ckpt_path)
+    print(f"Saved {ckpt_path} | best_val={best_val:.5f} | time={elapsed:.1f}s")
+
+    hf_token = os.environ.get("HF_TOKEN")
+    if hf_token:
+        api = HfApi(token=hf_token)
+        api.upload_file(path_or_fileobj=str(ckpt_path), path_in_repo=ckpt_name, repo_id=args.hf_repo)
+        print(f"Pushed {ckpt_name} to hf://{args.hf_repo}")
+
+
+if __name__ == "__main__":
+    main()
