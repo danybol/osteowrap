@@ -12,11 +12,20 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 import torch
 import trimesh
+from trimesh import smoothing
 
 from color_head.build_albedo_dataset import normalize_mesh
 from color_head.model import SurfaceColourTransformer
 from src.data.traits import TRAIT_KEYS, encode_traits
 from src.model.transformer import CLADE_TO_ID
+
+
+def smooth_skin_mesh(skin_mesh: trimesh.Trimesh, taubin_iters: int = 12) -> trimesh.Trimesh:
+    """Apply Taubin smoothing to remove marching-cubes voxel stair-stepping while preserving volume."""
+    out = skin_mesh.copy()
+    if taubin_iters > 0 and len(out.vertices) > 0 and len(out.faces) > 0:
+        smoothing.filter_taubin(out, lamb=0.5, nu=-0.53, iterations=taubin_iters)
+    return out
 
 
 def predict_vertex_albedo(
@@ -139,10 +148,12 @@ def main() -> None:
     parser.add_argument("--diet", default="unknown")
     parser.add_argument("--posture", default="unknown")
     parser.add_argument("--size-tier", default="unknown")
+    parser.add_argument("--taubin-iters", type=int, default=12)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     skin_mesh = trimesh.load(args.skin_mesh, force="mesh")
+    skin_mesh = smooth_skin_mesh(skin_mesh, taubin_iters=args.taubin_iters)
     bone_mesh = trimesh.load(args.bone_mesh, force="mesh") if args.bone_mesh else None
 
     model = SurfaceColourTransformer().to(device)
