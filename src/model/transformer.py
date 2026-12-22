@@ -1,10 +1,19 @@
-"""Pure PyTorch Cross-Attention SDF Transformer (Option B, ~10.7M params)."""
+"""Pure PyTorch Cross-Attention SDF Transformer (Option B, ~10.7M params) with clade conditioning."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
+
+CLADE_TO_ID = {
+    "unknown": 0,
+    "aves": 1,
+    "crocodylia": 2,
+    "squamata": 3,
+    "amphibia": 4,
+    "mammalia": 5,
+    "testudines": 6,
+}
 
 
 class CrossAttentionBlock(nn.Module):
@@ -30,7 +39,7 @@ class CrossAttentionBlock(nn.Module):
 
 
 class CrossAttentionSDFTransformer(nn.Module):
-    """Encodes bone point tokens via Self-Attention and decodes query SDF via Cross-Attention."""
+    """Encodes bone point tokens + optional clade token via Self-Attention and decodes SDF via Cross-Attention."""
 
     def __init__(
         self,
@@ -41,14 +50,20 @@ class CrossAttentionSDFTransformer(nn.Module):
         dim_feedforward: int = 1536,
         num_tokens: int = 512,
         num_freqs: int = 4,
+        num_clades: int = 7,
+        min_thickness: float = 0.02,
+        max_thickness: float = 0.45,
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
         self.num_freqs = num_freqs
+        self.min_thickness = min_thickness
+        self.max_thickness = max_thickness
         pos_dim = 3 + 3 * 2 * num_freqs
 
+        self.clade_embed = nn.Embedding(num_clades, d_model)
         self.bone_embed = nn.Sequential(
-            nn.Linear(pos_dim + 3, d_model),  # pos_enc(xyz) + normals
+            nn.Linear(pos_dim + 3, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
@@ -63,7 +78,7 @@ class CrossAttentionSDFTransformer(nn.Module):
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_encoder_layers)
 
         self.query_embed = nn.Sequential(
-            nn.Linear(pos_dim + 1, d_model),  # pos_enc(query_xyz) + min_bone_dist
+            nn.Linear(pos_dim + 1, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
@@ -87,7 +102,12 @@ class CrossAttentionSDFTransformer(nn.Module):
             feats.append(torch.cos(freq))
         return torch.cat(feats, dim=-1)
 
-    def forward(self, bone_xyz_norm: torch.Tensor, query_xyz: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        bone_xyz_norm: torch.Tensor,
+        query_xyz: torch.Tensor,
+        clade_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         b, n, _ = bone_xyz_norm.shape
         m = min(self.num_tokens, n)
         if m < n:
@@ -99,14 +119,19 @@ class CrossAttentionSDFTransformer(nn.Module):
         b_xyz = bone_sub[..., :3]
         b_nrm = bone_sub[..., 3:]
         b_tok = self.bone_embed(torch.cat([self._encode_pos(b_xyz), b_nrm], dim=-1))
-        b_tok = self.encoder(b_tok)  # (B, M, d_model)
 
-        min_bone_dist = torch.cdist(query_xyz, b_xyz, p=2).min(dim=-1, keepdim=True).values  # (B, Q, 1)
+        if clade_ids is None:
+            clade_ids = torch.zeros(b, dtype=torch.long, device=bone_xyz_norm.device)
+        c_tok = self.clade_embed(clade_ids).unsqueeze(1)  # (B, 1, d_model)
+        tokens = self.encoder(torch.cat([c_tok, b_tok], dim=1))  # (B, M+1, d_model)
+
+        min_bone_dist = torch.cdist(query_xyz, b_xyz, p=2).min(dim=-1, keepdim=True).values
         q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))
         for blk in self.decoder_blocks:
-            q_tok = blk(q_tok, b_tok)
+            q_tok = blk(q_tok, tokens)
 
-        thickness = 0.45 * torch.sigmoid(self.head(q_tok).squeeze(-1))
+        span = self.max_thickness - self.min_thickness
+        thickness = self.min_thickness + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
         return min_bone_dist.squeeze(-1) - thickness
 
     def count_parameters(self) -> int:

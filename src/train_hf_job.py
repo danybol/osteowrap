@@ -151,6 +151,12 @@ class CrossAttentionBlock(nn.Module):
         return q + self.ff(self.norm_ff(q))
 
 
+CLADE_TO_ID = {
+    "unknown": 0, "aves": 1, "crocodylia": 2, "squamata": 3,
+    "amphibia": 4, "mammalia": 5, "testudines": 6,
+}
+
+
 class CrossAttentionSDFTransformer(nn.Module):
     def __init__(
         self,
@@ -161,11 +167,17 @@ class CrossAttentionSDFTransformer(nn.Module):
         dim_feedforward: int = 1536,
         num_tokens: int = 512,
         num_freqs: int = 4,
+        num_clades: int = 7,
+        min_thickness: float = 0.02,
+        max_thickness: float = 0.45,
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
         self.num_freqs = num_freqs
+        self.min_thickness = min_thickness
+        self.max_thickness = max_thickness
         pos_dim = 3 + 3 * 2 * num_freqs
+        self.clade_embed = nn.Embedding(num_clades, d_model)
         self.bone_embed = nn.Sequential(nn.Linear(pos_dim + 3, d_model), nn.LayerNorm(d_model), nn.GELU())
         enc_layer = nn.TransformerEncoderLayer(
             d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward,
@@ -185,17 +197,28 @@ class CrossAttentionSDFTransformer(nn.Module):
             feats.extend([torch.sin(freq), torch.cos(freq)])
         return torch.cat(feats, dim=-1)
 
-    def forward(self, bone_xyz_norm: torch.Tensor, query_xyz: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        bone_xyz_norm: torch.Tensor,
+        query_xyz: torch.Tensor,
+        clade_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         b, n, _ = bone_xyz_norm.shape
         m = min(self.num_tokens, n)
         bone_sub = bone_xyz_norm[:, torch.linspace(0, n - 1, steps=m, device=bone_xyz_norm.device).long(), :] if m < n else bone_xyz_norm
         b_xyz, b_nrm = bone_sub[..., :3], bone_sub[..., 3:]
-        b_tok = self.encoder(self.bone_embed(torch.cat([self._encode_pos(b_xyz), b_nrm], dim=-1)))
+        b_tok = self.bone_embed(torch.cat([self._encode_pos(b_xyz), b_nrm], dim=-1))
+        if clade_ids is None:
+            clade_ids = torch.zeros(b, dtype=torch.long, device=bone_xyz_norm.device)
+        c_tok = self.clade_embed(clade_ids).unsqueeze(1)
+        tokens = self.encoder(torch.cat([c_tok, b_tok], dim=1))
         min_bone_dist = torch.cdist(query_xyz, b_xyz, p=2).min(dim=-1, keepdim=True).values
         q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))
         for blk in self.decoder_blocks:
-            q_tok = blk(q_tok, b_tok)
-        return min_bone_dist.squeeze(-1) - 0.45 * torch.sigmoid(self.head(q_tok).squeeze(-1))
+            q_tok = blk(q_tok, tokens)
+        span = self.max_thickness - self.min_thickness
+        thickness = self.min_thickness + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
+        return min_bone_dist.squeeze(-1) - thickness
 
 
 class SpecimenDataset(Dataset):
@@ -223,13 +246,14 @@ class SpecimenDataset(Dataset):
             b_nrm = b_nrm @ rot.T
             q_pts = q_pts @ rot.T
 
+        clade_id = int(data["clade_id"]) if "clade_id" in data else 0
         bone_in = np.concatenate([b_pts, b_nrm], axis=-1)
-        return torch.from_numpy(bone_in), torch.from_numpy(q_pts), torch.from_numpy(q_sdf)
+        return torch.from_numpy(bone_in), torch.from_numpy(q_pts), torch.from_numpy(q_sdf), torch.tensor(clade_id, dtype=torch.long)
 
 
 def eval_constant_dilation_baseline(val_loader: DataLoader, dilation: float = 0.15) -> float:
     total = 0.0
-    for bone_in, q_pts, q_sdf in val_loader:
+    for bone_in, q_pts, q_sdf, _ in val_loader:
         dists = torch.cdist(q_pts, bone_in[..., :3], p=2).min(dim=-1).values
         pred_sdf = dists - dilation
         total += float(F.smooth_l1_loss(pred_sdf, torch.clamp(q_sdf, -0.2, 0.2), beta=0.05).item())
@@ -287,10 +311,15 @@ def main() -> None:
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
-        for bone_in, q_pts, q_sdf in train_loader:
-            bone_in, q_pts, q_sdf = bone_in.to(device), q_pts.to(device), q_sdf.to(device)
+        for bone_in, q_pts, q_sdf, clade_id in train_loader:
+            bone_in, q_pts, q_sdf, clade_id = bone_in.to(device), q_pts.to(device), q_sdf.to(device), clade_id.to(device)
+            if args.arch == "transformer":
+                drop_mask = torch.rand_like(clade_id.float()) < 0.30
+                clade_in = torch.where(drop_mask, torch.zeros_like(clade_id), clade_id)
+                pred = model(bone_in, q_pts, clade_ids=clade_in)
+            else:
+                pred = model(bone_in, q_pts)
             opt.zero_grad()
-            pred = model(bone_in, q_pts)
             loss = F.smooth_l1_loss(pred, torch.clamp(q_sdf, -0.2, 0.2), beta=0.05)
             loss.backward()
             opt.step()
@@ -303,7 +332,7 @@ def main() -> None:
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
-            for bone_in, q_pts, q_sdf in val_loader:
+            for bone_in, q_pts, q_sdf, _ in val_loader:
                 bone_in, q_pts, q_sdf = bone_in.to(device), q_pts.to(device), q_sdf.to(device)
                 pred = model(bone_in, q_pts)
                 val_loss += float(
@@ -341,7 +370,7 @@ def main() -> None:
 
     model_cds, base_cds = [], []
     with torch.no_grad():
-        for bone_in, q_pts, q_sdf in val_loader:
+        for bone_in, q_pts, q_sdf, _ in val_loader:
             gt_mask = q_sdf.squeeze(0).abs() < 0.04
             if gt_mask.sum() < 50:
                 continue

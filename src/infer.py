@@ -14,7 +14,7 @@ import torch
 import trimesh
 
 from src.model.network import OsteoWrapNet
-from src.model.transformer import CrossAttentionSDFTransformer
+from src.model.transformer import CLADE_TO_ID, CrossAttentionSDFTransformer
 
 
 def render_side_by_side(
@@ -53,6 +53,7 @@ def infer_mesh(
     out_png: Path,
     grid_res: int = 64,
     arch: str = "transformer",
+    clade: str = "unknown",
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bone_mesh = trimesh.load(mesh_path, force="mesh")
@@ -64,6 +65,7 @@ def infer_mesh(
     b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 4096)
     b_nrm = b_norm.face_normals[b_fidx]
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
+    clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
 
     model: torch.nn.Module = (
         CrossAttentionSDFTransformer().to(device) if arch == "transformer" else OsteoWrapNet().to(device)
@@ -80,7 +82,10 @@ def infer_mesh(
     with torch.no_grad():
         for i in range(0, len(pts), 4096):
             chunk = torch.from_numpy(pts[i : i + 4096]).unsqueeze(0).to(device)
-            preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
+            if arch == "transformer":
+                preds.append(model(bone_in, chunk, clade_ids=clade_id).squeeze(0).cpu().numpy())
+            else:
+                preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
 
     verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
@@ -91,7 +96,7 @@ def infer_mesh(
     env_mesh = trimesh.Trimesh(vertices=verts_world, faces=faces, process=True)
     out_ply.parent.mkdir(parents=True, exist_ok=True)
     env_mesh.export(out_ply)
-    render_side_by_side(bone_mesh, env_mesh, out_png, title=mesh_path.stem)
+    render_side_by_side(bone_mesh, env_mesh, out_png, title=f"{mesh_path.stem} ({clade})")
     print(f"Exported {out_ply} and {out_png}")
 
 
@@ -100,11 +105,12 @@ def main() -> None:
     parser.add_argument("--mesh", required=True)
     parser.add_argument("--ckpt", required=True)
     parser.add_argument("--arch", choices=["pointnet", "transformer"], default="transformer")
+    parser.add_argument("--clade", default="unknown", help="Clade prior: unknown, aves, crocodylia, squamata, amphibia")
     parser.add_argument("--out-ply", default="outputs/dino_envelope.ply")
     parser.add_argument("--out-png", default="outputs/dino_side_by_side.png")
     parser.add_argument("--grid-res", type=int, default=64)
     args = parser.parse_args()
-    infer_mesh(Path(args.mesh), Path(args.ckpt), Path(args.out_ply), Path(args.out_png), args.grid_res, args.arch)
+    infer_mesh(Path(args.mesh), Path(args.ckpt), Path(args.out_ply), Path(args.out_png), args.grid_res, args.arch, args.clade)
 
 
 if __name__ == "__main__":
