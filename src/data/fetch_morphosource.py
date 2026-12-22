@@ -1,0 +1,228 @@
+"""Search and download open-access archosaur CT volumes and dinosaur skeleton meshes from MorphoSource."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import morphosource
+import morphosource.download as ms_dl
+from morphosource.exceptions import RestrictedDownloadError
+import yaml
+
+ARCHOSAUR_QUERIES = [
+    ("Alligator", "Crocodylia"),
+    ("Crocodylus", "Crocodylia"),
+    ("Caiman", "Crocodylia"),
+    ("Gallus", "Aves"),
+    ("Anas", "Aves"),
+    ("Columba", "Aves"),
+    ("Struthio", "Aves"),
+    ("Coturnix", "Aves"),
+    ("Aves", "Aves"),
+]
+
+DINO_QUERIES = [
+    "Tyrannosaurus",
+    "Allosaurus",
+    "Velociraptor",
+    "Triceratops",
+    "Dinosauria",
+]
+
+
+def _score_ct_item(item: Any) -> int:
+    title = str(getattr(item, "title", "") or "").lower()
+    score = 0
+    if "full body" in title or "whole body" in title:
+        score += 10
+    if "wet specimen" in title or "alcohol" in title or "ethanol" in title:
+        score += 5
+    if "head" in title or "skull" in title:
+        score += 3
+    if "stained" in title or "dice" in title:
+        score += 2
+    if "skeleton" in title or "dry" in title:
+        score -= 4
+    return score
+
+
+def _save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2))
+
+
+def fetch_archosaur_cts(
+    raw_dir: Path,
+    skipped_log: Path,
+    target_count: int = 25,
+    api_key: str | None = None,
+) -> list[dict[str, Any]]:
+    api_key = api_key or os.environ.get("MORPHOSOURCE_API_KEY")
+    if not api_key:
+        raise RuntimeError("MORPHOSOURCE_API_KEY environment variable is required.")
+
+    cfg = morphosource.DownloadConfig(
+        api_key=api_key,
+        use_statement="Academic/research geometric deep learning for bone-to-soft-tissue envelope prediction (osteowrap).",
+        use_categories=["Research"],
+    )
+
+    candidates: dict[str, dict[str, Any]] = {}
+    for query, clade in ARCHOSAUR_QUERIES:
+        try:
+            res = morphosource.search_media(
+                query=query,
+                visibility=morphosource.DownloadVisibility.OPEN,
+                media_type="Volumetric Image Series",
+                per_page=25,
+            )
+            for item in res.items:
+                mid = str(item.id)
+                if mid not in candidates:
+                    candidates[mid] = {
+                        "id": mid,
+                        "title": str(getattr(item, "title", "")),
+                        "query": query,
+                        "clade": clade,
+                        "score": _score_ct_item(item),
+                    }
+        except Exception as exc:
+            print(f"[warn] Search failed for {query}: {exc}")
+
+    sorted_candidates = sorted(
+        candidates.values(), key=lambda x: x["score"], reverse=True
+    )
+    print(f"Found {len(sorted_candidates)} unique open-access archosaur CT candidates.")
+
+    downloaded: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    if skipped_log.exists():
+        try:
+            skipped = json.loads(skipped_log.read_text())
+        except Exception:
+            skipped = []
+
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    for cand in sorted_candidates:
+        if len(downloaded) >= target_count:
+            break
+        mid = cand["id"]
+        spec_dir = raw_dir / mid
+        zip_path = spec_dir / f"{mid}.zip"
+        meta_path = spec_dir / "metadata.json"
+
+        if meta_path.exists() and any(spec_dir.glob("**/*.tif*")) or any(spec_dir.glob("**/*.dcm")):
+            downloaded.append(json.loads(meta_path.read_text()))
+            continue
+
+        spec_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            print(f"Downloading CT {mid} ({cand['clade']} | {cand['title'][:50]})...")
+            ms_dl.download_media_bundle(mid, str(zip_path), cfg)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(spec_dir / "extracted")
+            zip_path.unlink(missing_ok=True)
+            _save_json(meta_path, cand)
+            downloaded.append(cand)
+        except RestrictedDownloadError as exc:
+            print(f"[skip] RestrictedDownloadError for {mid}: {exc}")
+            skipped.append({"id": mid, "reason": "RestrictedDownloadError", "detail": str(exc)})
+        except Exception as exc:
+            print(f"[skip] Failed {mid}: {exc}")
+            skipped.append({"id": mid, "reason": type(exc).__name__, "detail": str(exc)})
+
+    _save_json(skipped_log, skipped)
+    print(f"Downloaded/cached {len(downloaded)} CT specimens; skipped {len(skipped)}.")
+    return downloaded
+
+
+def fetch_dinosaur_meshes(
+    dino_dir: Path,
+    target_count: int = 2,
+    api_key: str | None = None,
+) -> list[dict[str, Any]]:
+    api_key = api_key or os.environ.get("MORPHOSOURCE_API_KEY")
+    if not api_key:
+        raise RuntimeError("MORPHOSOURCE_API_KEY environment variable is required.")
+
+    cfg = morphosource.DownloadConfig(
+        api_key=api_key,
+        use_statement="Zero-shot dinosaur skeleton inference for osteowrap research project.",
+        use_categories=["Research"],
+    )
+
+    dino_dir.mkdir(parents=True, exist_ok=True)
+    downloaded: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for query in DINO_QUERIES:
+        if len(downloaded) >= target_count:
+            break
+        try:
+            res = morphosource.search_media(
+                query=query,
+                visibility=morphosource.DownloadVisibility.OPEN,
+                media_type="Mesh",
+                per_page=10,
+            )
+            for item in res.items:
+                if len(downloaded) >= target_count:
+                    break
+                mid = str(item.id)
+                title = str(getattr(item, "title", ""))
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                spec_dir = dino_dir / mid
+                meta_path = spec_dir / "metadata.json"
+                if meta_path.exists():
+                    downloaded.append(json.loads(meta_path.read_text()))
+                    continue
+                spec_dir.mkdir(parents=True, exist_ok=True)
+                zip_path = spec_dir / f"{mid}.zip"
+                try:
+                    print(f"Downloading Dino Mesh {mid} ({query} | {title[:50]})...")
+                    ms_dl.download_media_bundle(mid, str(zip_path), cfg)
+                    with zipfile.ZipFile(zip_path, "r") as zf:
+                        zf.extractall(spec_dir / "extracted")
+                    zip_path.unlink(missing_ok=True)
+                    meta = {"id": mid, "title": title, "query": query}
+                    _save_json(meta_path, meta)
+                    downloaded.append(meta)
+                except Exception as exc:
+                    print(f"[skip dino] {mid}: {exc}")
+        except Exception as exc:
+            print(f"[warn] Dino search failed for {query}: {exc}")
+
+    return downloaded
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/mvp.yaml")
+    parser.add_argument("--target", type=int, default=None)
+    parser.add_argument("--dino-count", type=int, default=2)
+    args = parser.parse_args()
+
+    cfg = yaml.safe_load(Path(args.config).read_text())
+    data_cfg = cfg["data"]
+    target = args.target or data_cfg["target_specimens"]
+
+    fetch_archosaur_cts(
+        raw_dir=Path(data_cfg["raw_dir"]),
+        skipped_log=Path(data_cfg["skipped_log"]),
+        target_count=target,
+    )
+    fetch_dinosaur_meshes(
+        dino_dir=Path(data_cfg["raw_dir"]) / "_dinos",
+        target_count=args.dino_count,
+    )
+
+
+if __name__ == "__main__":
+    main()

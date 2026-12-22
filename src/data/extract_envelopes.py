@@ -1,0 +1,219 @@
+"""Extract paired bone.ply and skin.ply meshes + QC snapshots from raw CT volumes."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any
+
+import fast_simplification
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import nibabel as nib
+import numpy as np
+import pydicom
+from scipy import ndimage
+from skimage.filters import threshold_otsu
+from skimage.measure import label, marching_cubes
+import tifffile
+import trimesh
+import yaml
+
+
+def load_ct_volume(specimen_dir: Path) -> tuple[np.ndarray, tuple[float, float, float]]:
+    """Load a 3D CT volume (.tif/.tiff stack, .dcm series, or .nii/.nii.gz) and voxel spacing."""
+    nii_files = sorted(list(specimen_dir.glob("**/*.nii")) + list(specimen_dir.glob("**/*.nii.gz")))
+    if nii_files:
+        img = nib.load(str(nii_files[0]))
+        vol = np.asarray(img.dataobj, dtype=np.float32)
+        zooms = img.header.get_zooms()[:3]
+        return vol, (float(zooms[0]), float(zooms[1]), float(zooms[2]))
+
+    tif_files = sorted(
+        [
+            p
+            for p in list(specimen_dir.glob("**/*.tif")) + list(specimen_dir.glob("**/*.tiff"))
+            if "__MACOSX" not in p.parts
+        ]
+    )
+    if tif_files:
+        if len(tif_files) == 1:
+            vol = tifffile.imread(str(tif_files[0])).astype(np.float32)
+        else:
+            slices = [tifffile.imread(str(p)).astype(np.float32) for p in tif_files]
+            vol = np.stack(slices, axis=0)
+        if vol.ndim == 4:
+            vol = vol[..., 0]
+        return vol, (1.0, 1.0, 1.0)
+
+    dcm_files = sorted([p for p in specimen_dir.glob("**/*.dcm") if "__MACOSX" not in p.parts])
+    if dcm_files:
+        datasets = []
+        for p in dcm_files:
+            ds = pydicom.dcmread(str(p))
+            if hasattr(ds, "pixel_array"):
+                datasets.append(ds)
+        datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", 0)))
+        vol = np.stack([d.pixel_array.astype(np.float32) for d in datasets], axis=0)
+        px = getattr(datasets[0], "PixelSpacing", [1.0, 1.0])
+        st = float(getattr(datasets[0], "SliceThickness", 1.0))
+        return vol, (st, float(px[0]), float(px[1]))
+
+    raise FileNotFoundError(f"No supported CT volume (.tif/.dcm/.nii) found in {specimen_dir}")
+
+
+def downsample_volume(
+    vol: np.ndarray,
+    spacing: tuple[float, float, float],
+    max_dim: int = 256,
+) -> tuple[np.ndarray, tuple[float, float, float]]:
+    cur_max = max(vol.shape)
+    if cur_max <= max_dim:
+        return vol, spacing
+    scale = max_dim / float(cur_max)
+    vol_ds = ndimage.zoom(vol, zoom=scale, order=1)
+    new_spacing = tuple(s / scale for s in spacing)
+    return vol_ds, new_spacing  # type: ignore[return-value]
+
+
+def _largest_components(mask: np.ndarray, min_rel_size: float = 0.01, max_keep: int = 5) -> np.ndarray:
+    lbl, num = label(mask, return_num=True)
+    if num == 0:
+        return mask
+    counts = np.bincount(lbl.ravel())
+    counts[0] = 0
+    max_c = counts.max()
+    keep_ids = [
+        idx
+        for idx in np.argsort(counts)[::-1][:max_keep]
+        if counts[idx] >= max_c * min_rel_size and counts[idx] > 0
+    ]
+    return np.isin(lbl, keep_ids)
+
+
+def _decimate_mesh(verts: np.ndarray, faces: np.ndarray, target_faces: int) -> trimesh.Trimesh:
+    if len(faces) > target_faces:
+        ratio = 1.0 - (target_faces / float(len(faces)))
+        ratio = float(np.clip(ratio, 0.05, 0.95))
+        verts, faces = fast_simplification.simplify(verts, faces, target_reduction=ratio)
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+    trimesh.repair.fix_normals(mesh)
+    return mesh
+
+
+def extract_pair(
+    vol: np.ndarray,
+    spacing: tuple[float, float, float],
+    target_faces: int = 30000,
+) -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
+    vmin, vmax = float(np.percentile(vol, 1.0)), float(np.percentile(vol, 99.9))
+    if vmax <= vmin:
+        raise ValueError("Degenerate volume intensity range.")
+    norm = np.clip((vol - vmin) / (vmax - vmin), 0.0, 1.0)
+
+    # Low-density body / soft-tissue threshold (skin envelope)
+    fg = norm[norm > 0.02]
+    if fg.size < 1000:
+        raise ValueError("Insufficient foreground voxels for soft-tissue extraction.")
+    otsu_low = float(threshold_otsu(fg)) if fg.size > 0 else 0.15
+    skin_thresh = min(0.18, max(0.04, otsu_low * 0.45))
+    skin_mask = norm > skin_thresh
+    skin_mask = _largest_components(skin_mask, min_rel_size=0.1, max_keep=1)
+    skin_mask = ndimage.binary_closing(skin_mask, iterations=2)
+    skin_mask = ndimage.binary_fill_holes(skin_mask)
+
+    # High-density bone threshold
+    bone_thresh = max(skin_thresh + 0.15, float(np.percentile(norm[skin_mask], 88)))
+    bone_mask = (norm > bone_thresh) & skin_mask
+    bone_mask = _largest_components(bone_mask, min_rel_size=0.01, max_keep=8)
+
+    if bone_mask.sum() < 500 or skin_mask.sum() < 2000:
+        raise ValueError("Extracted bone or skin mask too small.")
+
+    b_verts, b_faces, _, _ = marching_cubes(bone_mask.astype(np.float32), level=0.5, spacing=spacing)
+    s_verts, s_faces, _, _ = marching_cubes(skin_mask.astype(np.float32), level=0.5, spacing=spacing)
+
+    bone_mesh = _decimate_mesh(b_verts, b_faces, target_faces)
+    skin_mesh = _decimate_mesh(s_verts, s_faces, target_faces)
+
+    if skin_mesh.extents.max() < bone_mesh.extents.max() * 0.95:
+        raise ValueError("Skin envelope smaller than bone mesh; likely bad threshold.")
+
+    return bone_mesh, skin_mesh
+
+
+def save_qc_snapshot(
+    bone_mesh: trimesh.Trimesh,
+    skin_mesh: trimesh.Trimesh,
+    out_png: Path,
+    title: str = "",
+) -> None:
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    b_pts = bone_mesh.sample(3000)
+    s_pts = skin_mesh.sample(3000)
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    pairs = [(0, 1, "XY"), (0, 2, "XZ"), (1, 2, "YZ")]
+    for ax, (i, j, lbl) in zip(axes, pairs):
+        ax.scatter(s_pts[:, i], s_pts[:, j], s=1.5, c="#3b82f6", alpha=0.25, label="skin")
+        ax.scatter(b_pts[:, i], b_pts[:, j], s=1.5, c="#ef4444", alpha=0.65, label="bone")
+        ax.set_title(lbl)
+        ax.set_aspect("equal")
+        ax.axis("off")
+    axes[0].legend(loc="upper right", markerscale=4)
+    fig.suptitle(title or out_png.stem, fontsize=12)
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=140)
+    plt.close(fig)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", default="configs/mvp.yaml")
+    args = parser.parse_args()
+
+    cfg = yaml.safe_load(Path(args.config).read_text())
+    dcfg = cfg["data"]
+    raw_dir = Path(dcfg["raw_dir"])
+    meshes_dir = Path(dcfg["meshes_dir"])
+    qc_dir = Path(dcfg["qc_dir"])
+    skipped_path = Path(dcfg["skipped_log"])
+
+    skipped: list[dict[str, Any]] = []
+    if skipped_path.exists():
+        skipped = json.loads(skipped_path.read_text())
+
+    extracted = 0
+    for spec_dir in sorted(raw_dir.iterdir()):
+        if not spec_dir.is_dir() or spec_dir.name.startswith("_"):
+            continue
+        out_spec = meshes_dir / spec_dir.name
+        bone_out = out_spec / "bone.ply"
+        skin_out = out_spec / "skin.ply"
+        qc_out = qc_dir / f"{spec_dir.name}_qc.png"
+        if bone_out.exists() and skin_out.exists() and qc_out.exists():
+            extracted += 1
+            continue
+        try:
+            vol, spacing = load_ct_volume(spec_dir)
+            vol_ds, spacing_ds = downsample_volume(vol, spacing, max_dim=dcfg["max_volume_dim"])
+            bone_mesh, skin_mesh = extract_pair(vol_ds, spacing_ds, target_faces=dcfg["target_faces"])
+            out_spec.mkdir(parents=True, exist_ok=True)
+            bone_mesh.export(bone_out)
+            skin_mesh.export(skin_out)
+            save_qc_snapshot(bone_mesh, skin_mesh, qc_out, title=spec_dir.name)
+            extracted += 1
+            print(f"[ok] {spec_dir.name}: bone={len(bone_mesh.faces)}f skin={len(skin_mesh.faces)}f")
+        except Exception as exc:
+            print(f"[skip] {spec_dir.name}: {exc}")
+            skipped.append({"id": spec_dir.name, "reason": f"extract:{type(exc).__name__}", "detail": str(exc)})
+
+    skipped_path.parent.mkdir(parents=True, exist_ok=True)
+    skipped_path.write_text(json.dumps(skipped, indent=2))
+    print(f"Total extracted pairs: {extracted}")
+
+
+if __name__ == "__main__":
+    main()

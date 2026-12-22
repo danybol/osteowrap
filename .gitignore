@@ -8,8 +8,8 @@ build/
 .venv/
 venv/
 .env
-data/
-outputs/
+/data/
+/outputs/
 *.ply
 *.stl
 *.glb
