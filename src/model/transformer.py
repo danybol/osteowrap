@@ -125,7 +125,7 @@ class CrossAttentionSDFTransformer(nn.Module):
         c_tok = self.clade_embed(clade_ids).unsqueeze(1)  # (B, 1, d_model)
         tokens = self.encoder(torch.cat([c_tok, b_tok], dim=1))  # (B, M+1, d_model)
 
-        min_bone_dist = torch.cdist(query_xyz, b_xyz, p=2).min(dim=-1, keepdim=True).values
+        min_bone_dist = torch.cdist(query_xyz, bone_xyz_norm[..., :3], p=2).min(dim=-1, keepdim=True).values  # (B, Q, 1)
         q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))
         for blk in self.decoder_blocks:
             q_tok = blk(q_tok, tokens)

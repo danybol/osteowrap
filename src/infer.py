@@ -59,11 +59,13 @@ def infer_mesh(
     bone_mesh = trimesh.load(mesh_path, force="mesh")
     centroid = bone_mesh.vertices.mean(axis=0)
     radius = float(np.linalg.norm(bone_mesh.vertices - centroid, axis=1).max())
+    if radius < 1e-6:
+        raise ValueError(f"Degenerate bone mesh with zero radius: {mesh_path}")
 
     b_norm = bone_mesh.copy()
     b_norm.vertices = (bone_mesh.vertices - centroid) / radius
     b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 4096)
-    b_nrm = b_norm.face_normals[b_fidx]
+    b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
     clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
 
@@ -74,7 +76,7 @@ def infer_mesh(
     model.load_state_dict(state["model_state_dict"])
     model.eval()
 
-    grid = np.linspace(-1.4, 1.4, grid_res, dtype=np.float32)
+    grid = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
     xx, yy, zz = np.meshgrid(grid, grid, grid, indexing="ij")
     pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
 
@@ -88,6 +90,10 @@ def infer_mesh(
                 preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
 
+    if not (sdf_grid.min() < 0.0 < sdf_grid.max()):
+        raise RuntimeError(
+            f"Predicted SDF grid does not cross 0.0 (range [{sdf_grid.min():.4f}, {sdf_grid.max():.4f}])."
+        )
     verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
     step = (grid[-1] - grid[0]) / (grid_res - 1)
     verts_norm = verts * step + grid[0]

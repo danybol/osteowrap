@@ -83,10 +83,10 @@ def export_glb(bone: trimesh.Trimesh, skin: trimesh.Trimesh, out_glb: Path) -> N
     bone_c = bone.copy()
     skin_c = skin.copy()
     bone_c.visual = trimesh.visual.ColorVisuals(
-        mesh=bone_c, face_colors=np.tile([230, 214, 184, 255], (len(bone_c.faces), 1))
+        mesh=bone_c, face_colors=np.tile(np.array([230, 214, 184, 255], dtype=np.uint8), (len(bone_c.faces), 1))
     )
     skin_c.visual = trimesh.visual.ColorVisuals(
-        mesh=skin_c, face_colors=np.tile([110, 175, 225, 115], (len(skin_c.faces), 1))
+        mesh=skin_c, face_colors=np.tile(np.array([110, 175, 225, 115], dtype=np.uint8), (len(skin_c.faces), 1))
     )
     scene = trimesh.Scene({"skeleton": bone_c, "soft_tissue_envelope": skin_c})
     out_glb.parent.mkdir(parents=True, exist_ok=True)
@@ -94,12 +94,15 @@ def export_glb(bone: trimesh.Trimesh, skin: trimesh.Trimesh, out_glb: Path) -> N
 
 
 def export_html_viewer(glb_path: Path, out_html: Path, title: str = "OsteoWrap 3D Showcase") -> None:
+    import html as html_lib
+
+    safe_title = html_lib.escape(title)
     glb_b64 = base64.b64encode(glb_path.read_bytes()).decode("ascii")
     html = f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>{title}</title>
+  <title>{safe_title}</title>
   <style>
     body {{ margin: 0; background: #0f172a; color: #e2e8f0; font-family: system-ui, sans-serif; overflow: hidden; }}
     #hud {{ position: fixed; top: 14px; left: 16px; z-index: 10; background: rgba(15,23,42,0.75); padding: 10px 14px; border-radius: 10px; border: 1px solid #334155; }}
@@ -110,7 +113,7 @@ def export_html_viewer(glb_path: Path, out_html: Path, title: str = "OsteoWrap 3
 </head>
 <body>
   <div id="hud">
-    <h1>{title}</h1>
+    <h1>{safe_title}</h1>
     <p>Drag to orbit · Scroll to zoom · Translucent flesh over fossil bone</p>
   </div>
   <model-viewer
@@ -207,7 +210,7 @@ def render_val_comparison(
     if not val_ids:
         raise RuntimeError(f"No validation .npz files found in {dataset_dir / 'val'}")
 
-    g = np.linspace(-1.35, 1.35, grid_res, dtype=np.float32)
+    g = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
     xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
     grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
     step = (g[-1] - g[0]) / (grid_res - 1)
@@ -221,10 +224,10 @@ def render_val_comparison(
         skin_raw = trimesh.load(meshes_dir / vid / "skin.ply", force="mesh")
         b_norm, s_norm, _, _ = normalize_pair(bone_raw, skin_raw)
 
-        npz = np.load(dataset_dir / "val" / f"{vid}.npz")
-        bone_in = torch.from_numpy(
-            np.concatenate([npz["bone_points"], npz["bone_normals"]], axis=-1)
-        ).unsqueeze(0).to(device)
+        with np.load(dataset_dir / "val" / f"{vid}.npz") as npz:
+            bone_in = torch.from_numpy(
+                np.concatenate([npz["bone_points"], npz["bone_normals"]], axis=-1)
+            ).unsqueeze(0).to(device)
 
         preds = []
         with torch.no_grad():
@@ -232,17 +235,26 @@ def render_val_comparison(
                 c = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
                 preds.append(model(bone_in, c).squeeze(0).cpu().numpy())
         sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
-        level = 0.0 if (sdf_grid.min() < 0.0 < sdf_grid.max()) else float(sdf_grid.min() + 0.02)
-        verts, faces, _, _ = marching_cubes(sdf_grid, level=level)
-        pred_mesh = trimesh.Trimesh(vertices=verts * step + g[0], faces=faces, process=True)
-        smoothing.filter_taubin(pred_mesh, lamb=0.5, nu=-0.53, iterations=8)
+        if sdf_grid.min() < 0.0 < sdf_grid.max():
+            level = 0.0
+        else:
+            level = float(0.5 * (sdf_grid.min() + sdf_grid.max()))
+        if sdf_grid.max() > sdf_grid.min() + 1e-6:
+            verts, faces, _, _ = marching_cubes(sdf_grid, level=level)
+            pred_mesh = trimesh.Trimesh(vertices=verts * step + g[0], faces=faces, process=True)
+            smoothing.filter_taubin(pred_mesh, lamb=0.5, nu=-0.53, iterations=8)
+        else:
+            pred_mesh = trimesh.Trimesh()
 
         b_pts = b_norm.sample(2500)
         gt_pts = s_norm.sample(3000)
-        pr_pts = pred_mesh.sample(3000)
-
-        d = torch.cdist(torch.from_numpy(pr_pts).float(), torch.from_numpy(gt_pts).float(), p=2)
-        cd = float((d.min(dim=1).values.mean() + d.min(dim=0).values.mean()).item())
+        if len(pred_mesh.faces) > 0 and pred_mesh.area > 0:
+            pr_pts = pred_mesh.sample(3000)
+            d = torch.cdist(torch.from_numpy(pr_pts).float(), torch.from_numpy(gt_pts).float(), p=2)
+            cd = float((d.min(dim=1).values.mean() + d.min(dim=0).values.mean()).item())
+        else:
+            pr_pts = np.zeros((0, 3), dtype=np.float32)
+            cd = float("nan")
 
         titles = [f"{vid} — Real CT Skin + Bone", f"{vid} — Predicted Skin + Bone", f"{vid} — Overlay (CD={cd:.4f})"]
         for col, ax in enumerate(axes[row]):

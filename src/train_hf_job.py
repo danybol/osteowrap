@@ -117,8 +117,8 @@ class OsteoWrapNet(nn.Module):
     def forward(self, bone_xyz_norm: torch.Tensor, query_xyz: torch.Tensor) -> torch.Tensor:
         anchor_xyz, local_feat, global_feat = self.encoder(bone_xyz_norm)
         b, q, _ = query_xyz.shape
+        min_bone_dist, _ = knn_gather(query_xyz, bone_xyz_norm[..., :3], k=1)
         knn_d, knn_idx = knn_gather(query_xyz, anchor_xyz, k=8)
-        min_bone_dist = knn_d[..., :1]
         weights = 1.0 / (knn_d + 1e-4)
         weights = weights / weights.sum(dim=-1, keepdim=True)
         batch_idx = torch.arange(b, device=query_xyz.device)[:, None, None]
@@ -212,13 +212,19 @@ class CrossAttentionSDFTransformer(nn.Module):
             clade_ids = torch.zeros(b, dtype=torch.long, device=bone_xyz_norm.device)
         c_tok = self.clade_embed(clade_ids).unsqueeze(1)
         tokens = self.encoder(torch.cat([c_tok, b_tok], dim=1))
-        min_bone_dist = torch.cdist(query_xyz, b_xyz, p=2).min(dim=-1, keepdim=True).values
+        min_bone_dist = torch.cdist(query_xyz, bone_xyz_norm[..., :3], p=2).min(dim=-1, keepdim=True).values
         q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))
         for blk in self.decoder_blocks:
             q_tok = blk(q_tok, tokens)
         span = self.max_thickness - self.min_thickness
         thickness = self.min_thickness + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
         return min_bone_dist.squeeze(-1) - thickness
+
+
+def clamped_sdf_loss(pred_sdf: torch.Tensor, target_sdf: torch.Tensor, clamp_val: float = 0.2) -> torch.Tensor:
+    per_pt = F.smooth_l1_loss(pred_sdf, target_sdf, beta=0.05, reduction="none")
+    weights = torch.where(target_sdf.abs() <= clamp_val, 1.0, 0.2)
+    return (per_pt * weights).mean()
 
 
 class SpecimenDataset(Dataset):
@@ -232,11 +238,11 @@ class SpecimenDataset(Dataset):
         return len(self.files)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        data = np.load(self.files[idx])
-        b_pts = data["bone_points"].astype(np.float32)
-        b_nrm = data["bone_normals"].astype(np.float32)
-        q_pts = data["query_points"].astype(np.float32)
-        q_sdf = data["query_sdf"].astype(np.float32)
+        with np.load(self.files[idx]) as data:
+            b_pts = data["bone_points"].astype(np.float32)
+            b_nrm = data["bone_normals"].astype(np.float32)
+            q_pts = data["query_points"].astype(np.float32)
+            q_sdf = data["query_sdf"].astype(np.float32)
 
         if self.augment:
             theta = random.uniform(0, 2 * np.pi)
@@ -256,7 +262,7 @@ def eval_constant_dilation_baseline(val_loader: DataLoader, dilation: float = 0.
     for bone_in, q_pts, q_sdf, _ in val_loader:
         dists = torch.cdist(q_pts, bone_in[..., :3], p=2).min(dim=-1).values
         pred_sdf = dists - dilation
-        total += float(F.smooth_l1_loss(pred_sdf, torch.clamp(q_sdf, -0.2, 0.2), beta=0.05).item())
+        total += float(clamped_sdf_loss(pred_sdf, q_sdf).item())
     return total / max(1, len(val_loader))
 
 
@@ -285,8 +291,10 @@ def main() -> None:
 
     train_ds = SpecimenDataset(ds_dir / "train", augment=True, smoke_limit=2 if args.smoke_test else None)
     val_ds = SpecimenDataset(ds_dir / "val", augment=False, smoke_limit=1 if args.smoke_test else None)
+    if len(train_ds) == 0 or len(val_ds) == 0:
+        raise RuntimeError(f"Empty dataset split in {ds_dir}: train={len(train_ds)}, val={len(val_ds)}")
 
-    train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, max(1, len(train_ds))), shuffle=True)
+    train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
 
     baseline_val = eval_constant_dilation_baseline(val_loader, dilation=0.15)
@@ -320,7 +328,7 @@ def main() -> None:
             else:
                 pred = model(bone_in, q_pts)
             opt.zero_grad()
-            loss = F.smooth_l1_loss(pred, torch.clamp(q_sdf, -0.2, 0.2), beta=0.05)
+            loss = clamped_sdf_loss(pred, q_sdf)
             loss.backward()
             opt.step()
             total_loss += float(loss.item())
@@ -335,9 +343,7 @@ def main() -> None:
             for bone_in, q_pts, q_sdf, _ in val_loader:
                 bone_in, q_pts, q_sdf = bone_in.to(device), q_pts.to(device), q_sdf.to(device)
                 pred = model(bone_in, q_pts)
-                val_loss += float(
-                    F.smooth_l1_loss(pred, torch.clamp(q_sdf, -0.2, 0.2), beta=0.05).item()
-                )
+                val_loss += float(clamped_sdf_loss(pred, q_sdf).item())
         val_loss /= max(1, len(val_loader))
         if val_loss < best_val:
             best_val = val_loss
@@ -359,7 +365,7 @@ def main() -> None:
     # Evaluate Val Chamfer Distance (model vs. constant-dilation baseline)
     model.eval()
     grid_res = 40
-    g = np.linspace(-1.4, 1.4, grid_res, dtype=np.float32)
+    g = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
     xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
     grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
     step_sz = (g[-1] - g[0]) / (grid_res - 1)
@@ -402,7 +408,8 @@ def main() -> None:
 
     if model_cds and base_cds:
         print(
-            f"Val Chamfer Distance | Model={np.mean(model_cds):.5f} vs Baseline={np.mean(base_cds):.5f}"
+            f"Val Chamfer Distance | Model={np.mean(model_cds):.5f} (n={len(model_cds)}) "
+            f"vs Baseline={np.mean(base_cds):.5f} (n={len(base_cds)})"
         )
 
     hf_token = os.environ.get("HF_TOKEN")

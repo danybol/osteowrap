@@ -104,10 +104,10 @@ def load_ct_volume(
             except Exception:
                 continue
         if datasets:
-            datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", 0)))
+            datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", None) or 0))
             vol = np.stack([d.pixel_array.astype(np.float32) for d in datasets], axis=0)
-            px = getattr(datasets[0], "PixelSpacing", [1.0, 1.0])
-            st = float(getattr(datasets[0], "SliceThickness", 1.0)) * z_stride
+            px = getattr(datasets[0], "PixelSpacing", None) or [1.0, 1.0]
+            st = float(getattr(datasets[0], "SliceThickness", None) or 1.0) * z_stride
             return vol, (st, float(px[0]), float(px[1]))
 
     raise FileNotFoundError(f"No supported CT volume (.tif/.dcm/.nii) found in {specimen_dir}")
@@ -254,9 +254,11 @@ def main() -> None:
     qc_dir = Path(dcfg["qc_dir"])
     skipped_path = Path(dcfg["skipped_log"])
 
-    skipped: list[dict[str, Any]] = []
+    skipped_by_id: dict[str, dict[str, Any]] = {}
     if skipped_path.exists():
-        skipped = json.loads(skipped_path.read_text())
+        for entry in json.loads(skipped_path.read_text()):
+            if "id" in entry:
+                skipped_by_id[str(entry["id"])] = entry
 
     extracted = 0
     for spec_dir in sorted(raw_dir.iterdir()):
@@ -281,10 +283,14 @@ def main() -> None:
             print(f"[ok] {spec_dir.name}: bone={len(bone_mesh.faces)}f skin={len(skin_mesh.faces)}f")
         except Exception as exc:
             print(f"[skip] {spec_dir.name}: {exc}")
-            skipped.append({"id": spec_dir.name, "reason": f"extract:{type(exc).__name__}", "detail": str(exc)})
+            skipped_by_id[spec_dir.name] = {
+                "id": spec_dir.name,
+                "reason": f"extract:{type(exc).__name__}",
+                "detail": str(exc),
+            }
 
     skipped_path.parent.mkdir(parents=True, exist_ok=True)
-    skipped_path.write_text(json.dumps(skipped, indent=2))
+    skipped_path.write_text(json.dumps(list(skipped_by_id.values()), indent=2))
     print(f"Total extracted pairs: {extracted}")
 
 

@@ -11,9 +11,10 @@ def clamped_sdf_loss(
     target_sdf: torch.Tensor,
     clamp_val: float = 0.2,
 ) -> torch.Tensor:
-    """Smooth L1 loss against clamped target SDF values (avoids zero-grad dead zones on pred_sdf)."""
-    tgt_c = torch.clamp(target_sdf, -clamp_val, clamp_val)
-    return F.smooth_l1_loss(pred_sdf, tgt_c, beta=0.05)
+    """Surface-weighted Smooth L1 loss (avoids zero-grad dead zones and false far-field targets)."""
+    per_pt = F.smooth_l1_loss(pred_sdf, target_sdf, beta=0.05, reduction="none")
+    weights = torch.where(target_sdf.abs() <= clamp_val, 1.0, 0.2)
+    return (per_pt * weights).mean()
 
 
 def occupancy_bce_loss(

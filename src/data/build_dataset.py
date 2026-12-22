@@ -57,12 +57,8 @@ def sample_specimen_npz(
     query_pts = np.concatenate([q_skin, q_uni, q_bone], axis=0).astype(np.float32)
     rng.shuffle(query_pts)
 
-    # Fast, memory-safe SDF: cKDTree distance to dense skin surface + contains() sign
+    # Fast, memory-safe SDF: cKDTree distance + contains() sign on the same mesh
     from scipy.spatial import cKDTree
-
-    surf_pts, _ = trimesh.sample.sample_surface(skin_mesh, 40000)
-    tree = cKDTree(surf_pts)
-    dists, _ = tree.query(query_pts, k=1)
 
     sdf_mesh = skin_mesh
     if len(skin_mesh.faces) > 4000:
@@ -73,7 +69,13 @@ def sample_specimen_npz(
             skin_mesh.faces,
             target_reduction=float(np.clip(ratio, 0.05, 0.98)),
         )
-        sdf_mesh = trimesh.Trimesh(vertices=sv, faces=sf, process=True)
+        cand_mesh = trimesh.Trimesh(vertices=sv, faces=sf, process=True)
+        if cand_mesh.is_watertight:
+            sdf_mesh = cand_mesh
+
+    surf_pts, _ = trimesh.sample.sample_surface(sdf_mesh, 40000)
+    tree = cKDTree(surf_pts)
+    dists, _ = tree.query(query_pts, k=1)
 
     inside = np.concatenate(
         [sdf_mesh.contains(query_pts[i : i + 2048]) for i in range(0, len(query_pts), 2048)],

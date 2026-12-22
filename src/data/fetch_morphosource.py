@@ -142,23 +142,32 @@ def fetch_archosaur_cts(
     print(f"Found {len(sorted_candidates)} open-access archosaur CT candidates <= {max_bytes // (1024*1024)} MB.")
 
     downloaded: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
+    skipped_by_id: dict[str, dict[str, Any]] = {}
     if skipped_log.exists():
         try:
-            skipped = json.loads(skipped_log.read_text())
+            for entry in json.loads(skipped_log.read_text()):
+                if "id" in entry:
+                    skipped_by_id[str(entry["id"])] = entry
         except Exception:
-            skipped = []
+            skipped_by_id = {}
 
     raw_dir.mkdir(parents=True, exist_ok=True)
     for cand in sorted_candidates:
         if len(downloaded) >= target_count:
             break
         mid = cand["id"]
+        if mid in skipped_by_id:
+            continue
         spec_dir = raw_dir / mid
         zip_path = spec_dir / f"{mid}.zip"
         meta_path = spec_dir / "metadata.json"
 
-        if meta_path.exists() and any(spec_dir.glob("**/*.tif*")) or any(spec_dir.glob("**/*.dcm")):
+        has_vol = (
+            any(spec_dir.glob("**/*.tif*"))
+            or any(spec_dir.glob("**/*.dcm"))
+            or any(spec_dir.glob("**/*.nii*"))
+        )
+        if meta_path.exists() and has_vol:
             downloaded.append(json.loads(meta_path.read_text()))
             continue
 
@@ -173,11 +182,12 @@ def fetch_archosaur_cts(
             downloaded.append(cand)
         except RestrictedDownloadError as exc:
             print(f"[skip] RestrictedDownloadError for {mid}: {exc}")
-            skipped.append({"id": mid, "reason": "RestrictedDownloadError", "detail": str(exc)})
+            skipped_by_id[mid] = {"id": mid, "reason": "RestrictedDownloadError", "detail": str(exc)}
         except Exception as exc:
             print(f"[skip] Failed {mid}: {exc}")
-            skipped.append({"id": mid, "reason": type(exc).__name__, "detail": str(exc)})
+            skipped_by_id[mid] = {"id": mid, "reason": type(exc).__name__, "detail": str(exc)}
 
+    skipped = list(skipped_by_id.values())
     _save_json(skipped_log, skipped)
     print(f"Downloaded/cached {len(downloaded)} CT specimens; skipped {len(skipped)}.")
     return downloaded

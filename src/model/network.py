@@ -114,8 +114,8 @@ class OsteoWrapNet(nn.Module):
         anchor_xyz, local_feat, global_feat = self.encoder(bone_xyz_norm)
         b, q, _ = query_xyz.shape
 
+        min_bone_dist, _ = knn_gather(query_xyz, bone_xyz_norm[..., :3], k=1)  # (B, Q, 1)
         knn_d, knn_idx = knn_gather(query_xyz, anchor_xyz, k=8)  # (B, Q, 8)
-        min_bone_dist = knn_d[..., :1]  # (B, Q, 1)
         weights = 1.0 / (knn_d + 1e-4)
         weights = weights / weights.sum(dim=-1, keepdim=True)  # (B, Q, 8)
 
