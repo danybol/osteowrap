@@ -93,21 +93,50 @@ def load_ct_volume(
             dcm_files = sorted(candidates)
 
     if dcm_files:
-        z_stride = max(1, int(np.ceil(len(dcm_files) / float(max_slices))))
-        dcm_files = dcm_files[::z_stride]
-        datasets = []
+        from collections import defaultdict
+
+        groups: dict[tuple[str, tuple[int, ...]], list[Any]] = defaultdict(list)
         for p in dcm_files:
             try:
                 ds = pydicom.dcmread(str(p), force=True)
                 if hasattr(ds, "pixel_array"):
-                    datasets.append(ds)
+                    uid = str(getattr(ds, "SeriesInstanceUID", ""))
+                    groups[(uid, tuple(ds.pixel_array.shape))].append(ds)
             except Exception:
                 continue
-        if datasets:
-            datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", None) or 0))
-            vol = np.stack([d.pixel_array.astype(np.float32) for d in datasets], axis=0)
+        if groups:
+            datasets = groups[max(groups, key=lambda k: len(groups[k]))]
+
+            def _z_pos(d: Any) -> float | None:
+                ipp = getattr(d, "ImagePositionPatient", None)
+                if ipp is not None and len(ipp) >= 3:
+                    return float(ipp[2])
+                return None
+
+            if all(_z_pos(d) is not None for d in datasets):
+                datasets.sort(key=lambda d: _z_pos(d) or 0.0)
+            else:
+                datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", None) or 0))
+
+            z_stride = max(1, int(np.ceil(len(datasets) / float(max_slices))))
+            datasets = datasets[::z_stride]
+
+            slices = []
+            for d in datasets:
+                arr = d.pixel_array.astype(np.float32)
+                slope = float(getattr(d, "RescaleSlope", 1.0) or 1.0)
+                intercept = float(getattr(d, "RescaleIntercept", 0.0) or 0.0)
+                slices.append(arr * slope + intercept)
+            vol = np.stack(slices, axis=0)
+
             px = getattr(datasets[0], "PixelSpacing", None) or [1.0, 1.0]
-            st = float(getattr(datasets[0], "SliceThickness", None) or 1.0) * z_stride
+            z_vals = [_z_pos(d) for d in datasets]
+            if all(z is not None for z in z_vals) and len(z_vals) >= 2:
+                diffs = np.abs(np.diff([float(z) for z in z_vals if z is not None]))
+                pos_diffs = diffs[diffs > 1e-4]
+                st = float(np.median(pos_diffs)) if pos_diffs.size > 0 else float(getattr(datasets[0], "SliceThickness", None) or 1.0) * z_stride
+            else:
+                st = float(getattr(datasets[0], "SliceThickness", None) or 1.0) * z_stride
             return vol, (st, float(px[0]), float(px[1]))
 
     raise FileNotFoundError(f"No supported CT volume (.tif/.dcm/.nii) found in {specimen_dir}")
@@ -167,6 +196,34 @@ def _is_jar_artifact(mask: np.ndarray) -> bool:
     return border_frac > 0.35
 
 
+def _drop_ct_bed(mask: np.ndarray, norm: np.ndarray, skin_thresh: float) -> np.ndarray:
+    """Break thin bridges to a CT scanner bed/table and keep the bone-bearing body component."""
+    if not mask.any():
+        return mask
+    # Suppress flat CT-table columns that span >85% of the Z-axis (tapered anatomy does not)
+    cleaned = mask.copy()
+    if cleaned.shape[0] >= 32:
+        z_span = cleaned.mean(axis=0) > 0.85
+        if z_span.any() and float(z_span.mean()) < 0.25:
+            cleaned[:, z_span] = False
+
+    bone_seed = (norm > max(skin_thresh + 0.15, float(np.percentile(norm[mask], 90)))) & cleaned
+    if bone_seed.sum() < 50:
+        return mask
+    opened = ndimage.binary_opening(cleaned, iterations=2)
+    lbl, num = label(opened, return_num=True)
+    if num == 0:
+        return cleaned
+    bone_counts = np.bincount(lbl[bone_seed].ravel(), minlength=num + 1)
+    bone_counts[0] = 0
+    best = int(bone_counts.argmax())
+    if bone_counts[best] == 0:
+        return cleaned
+    keep_ids = np.where(bone_counts >= max(1, int(bone_counts[best] * 0.1)))[0]
+    kept = np.isin(lbl, keep_ids)
+    return ndimage.binary_dilation(kept, iterations=2) & cleaned
+
+
 def extract_pair(
     vol: np.ndarray,
     spacing: tuple[float, float, float],
@@ -188,6 +245,7 @@ def extract_pair(
         skin_thresh = min(0.32, max(0.04, otsu_low * mult))
         cand = norm > skin_thresh
         cand = _largest_components(cand, min_rel_size=0.1, max_keep=1)
+        cand = _drop_ct_bed(cand, norm, skin_thresh)
         cand = ndimage.binary_closing(cand, iterations=2)
         cand = ndimage.binary_fill_holes(cand)
         if not _is_jar_artifact(cand):
