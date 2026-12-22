@@ -101,3 +101,27 @@ def test_transformer_param_budget_and_forward() -> None:
     out_unk = model(bone_in, q_pts)
     assert out_unk.shape == (1, 256)
     assert not torch.allclose(out, out_unk)
+
+
+def test_asymmetric_loss_and_bridged_high_density() -> None:
+    target = torch.tensor([[-0.10, -0.10]])
+    pred_under = torch.tensor([[-0.02, -0.02]])  # under-predicted inside GT flesh
+    pred_over = torch.tensor([[-0.18, -0.18]])   # over-predicted by same delta
+    loss_under = clamped_sdf_loss(pred_under, target, under_weight=2.0)
+    loss_over = clamped_sdf_loss(pred_over, target, under_weight=2.0)
+    assert float(loss_under.item()) > float(loss_over.item()) * 1.5
+
+    # Percentile-radius normalization
+    bone = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    skin = trimesh.creation.icosphere(subdivisions=2, radius=1.4)
+    _, _, _, r95 = normalize_pair(bone, skin, radius_percentile=95.0)
+    assert abs(r95 - 1.0) < 1e-3
+
+    # High-density bone points (8192) with bridged residual
+    model = CrossAttentionSDFTransformer(num_tokens=1024, use_bridged_residual=True)
+    assert 5_000_000 <= model.count_parameters() <= 15_000_000
+    bone_dense = torch.randn(1, 8192, 6) * 0.5
+    q_pts = torch.randn(1, 128, 3) * 0.5
+    out = model(bone_dense, q_pts)
+    assert out.shape == (1, 128)
+

@@ -15,11 +15,13 @@ import yaml
 def normalize_pair(
     bone_mesh: trimesh.Trimesh,
     skin_mesh: trimesh.Trimesh,
+    radius_percentile: float = 100.0,
 ) -> tuple[trimesh.Trimesh, trimesh.Trimesh, np.ndarray, float]:
-    """Normalize both meshes identically using the bone mesh's centroid and max radius."""
+    """Normalize both meshes identically using the bone mesh's centroid and percentile radius."""
     centroid = bone_mesh.vertices.mean(axis=0)
     b_centered = bone_mesh.vertices - centroid
-    radius = float(np.linalg.norm(b_centered, axis=1).max())
+    dists = np.linalg.norm(b_centered, axis=1)
+    radius = float(dists.max()) if radius_percentile >= 100.0 else float(np.percentile(dists, radius_percentile))
     if radius < 1e-6:
         raise ValueError("Degenerate bone mesh with zero radius.")
 
@@ -42,9 +44,10 @@ def sample_specimen_npz(
     b_pts, b_face_idx = trimesh.sample.sample_surface(bone_mesh, n_bone)
     b_norms = bone_mesh.face_normals[b_face_idx]
 
-    n_skin = n_query // 2
-    n_uni = int(n_query * 0.3)
-    n_bone_q = n_query - n_skin - n_uni
+    n_skin = int(n_query * 0.40)
+    n_uni = int(n_query * 0.20)
+    n_bone_q = int(n_query * 0.20)
+    n_cavity = n_query - n_skin - n_uni - n_bone_q
 
     s_surf, _ = trimesh.sample.sample_surface(skin_mesh, n_skin)
     q_skin = s_surf + rng.normal(0.0, 0.05, size=s_surf.shape)
@@ -54,7 +57,13 @@ def sample_specimen_npz(
     b_surf_q, _ = trimesh.sample.sample_surface(bone_mesh, n_bone_q)
     q_bone = b_surf_q + rng.normal(0.0, 0.04, size=b_surf_q.shape)
 
-    query_pts = np.concatenate([q_skin, q_uni, q_bone], axis=0).astype(np.float32)
+    # Interior-cavity / inter-limb midpoint sampling across ribcage, pelvis, and limbs
+    idx_a = rng.integers(0, len(b_pts), size=n_cavity)
+    idx_b = rng.integers(0, len(b_pts), size=n_cavity)
+    t = rng.uniform(0.15, 0.85, size=(n_cavity, 1))
+    q_cavity = t * b_pts[idx_a] + (1.0 - t) * b_pts[idx_b] + rng.normal(0.0, 0.03, size=(n_cavity, 3))
+
+    query_pts = np.concatenate([q_skin, q_uni, q_bone, q_cavity], axis=0).astype(np.float32)
     rng.shuffle(query_pts)
 
     # Fast, memory-safe SDF: cKDTree distance + contains() sign on the same mesh
@@ -98,6 +107,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/mvp.yaml")
     parser.add_argument("--taxonomic-holdout", action="store_true", help="Hold out all Aves & Crocodylia strictly for val")
+    parser.add_argument("--radius-percentile", type=float, default=95.0, help="Percentile of bone vertex radii for normalization (90-95 mitigates splayed-limb/tail scale compression)")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text())
@@ -139,7 +149,7 @@ def main() -> None:
             continue
         bone_mesh = trimesh.load(spec_dir / "bone.ply", force="mesh")
         skin_mesh = trimesh.load(spec_dir / "skin.ply", force="mesh")
-        b_norm, s_norm, _, _ = normalize_pair(bone_mesh, skin_mesh)
+        b_norm, s_norm, _, _ = normalize_pair(bone_mesh, skin_mesh, radius_percentile=args.radius_percentile)
         arrays = sample_specimen_npz(
             b_norm,
             s_norm,

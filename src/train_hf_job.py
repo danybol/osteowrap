@@ -157,6 +157,45 @@ CLADE_TO_ID = {
 }
 
 
+def compute_bridged_sdf(
+    bone_xyz: torch.Tensor,
+    query_xyz: torch.Tensor,
+    grid_res: int = 36,
+    bound: float = 1.55,
+    close_iters: int = 2,
+) -> torch.Tensor:
+    b, _, _ = bone_xyz.shape
+    device = bone_xyz.device
+    step = (2.0 * bound) / (grid_res - 1)
+    idx = torch.clamp(torch.round((bone_xyz + bound) / step).long(), 0, grid_res - 1)
+    flat_idx = idx[..., 0] * (grid_res * grid_res) + idx[..., 1] * grid_res + idx[..., 2]
+    occ = torch.zeros((b, grid_res * grid_res * grid_res), device=device, dtype=torch.float32)
+    occ.scatter_(1, flat_idx, 1.0)
+    occ_3d = occ.view(b, 1, grid_res, grid_res, grid_res)
+
+    k = 1 + 2 * close_iters
+    dil = F.max_pool3d(occ_3d, kernel_size=k, stride=1, padding=close_iters)
+    closed = -F.max_pool3d(-dil, kernel_size=k, stride=1, padding=close_iters)
+    eroded_1 = -F.max_pool3d(-closed, kernel_size=3, stride=1, padding=1)
+    surf_mask = (closed - eroded_1).squeeze(1) > 0.5
+
+    lin = torch.linspace(-bound, bound, grid_res, device=device, dtype=torch.float32)
+    gx, gy, gz = torch.meshgrid(lin, lin, lin, indexing="ij")
+    grid_coords = torch.stack([gx, gy, gz], dim=-1)
+
+    q_norm = (query_xyz / bound).view(b, 1, 1, -1, 3)[..., [2, 1, 0]]
+    inside = F.grid_sample(closed, q_norm, mode="nearest", align_corners=True).view(b, -1) > 0.5
+
+    dists_out = []
+    for bi in range(b):
+        surf_pts = grid_coords[surf_mask[bi]]
+        if surf_pts.numel() == 0:
+            surf_pts = bone_xyz[bi]
+        dists_out.append(torch.cdist(query_xyz[bi], surf_pts, p=2).min(dim=-1).values)
+    dist = torch.stack(dists_out, dim=0)
+    return torch.where(inside, -dist, dist).unsqueeze(-1)
+
+
 class CrossAttentionSDFTransformer(nn.Module):
     def __init__(
         self,
@@ -165,18 +204,21 @@ class CrossAttentionSDFTransformer(nn.Module):
         num_encoder_layers: int = 4,
         num_decoder_layers: int = 2,
         dim_feedforward: int = 1536,
-        num_tokens: int = 512,
+        num_tokens: int = 1024,
         num_freqs: int = 4,
         num_clades: int = 7,
-        min_thickness: float = 0.02,
-        max_thickness: float = 0.45,
+        min_thickness: float | None = None,
+        max_thickness: float | None = None,
+        use_bridged_residual: bool = True,
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
         self.num_freqs = num_freqs
-        self.min_thickness = min_thickness
-        self.max_thickness = max_thickness
+        self.use_bridged_residual = use_bridged_residual
+        self.min_thickness = (-0.20 if use_bridged_residual else 0.02) if min_thickness is None else min_thickness
+        self.max_thickness = (0.35 if use_bridged_residual else 0.45) if max_thickness is None else max_thickness
         pos_dim = 3 + 3 * 2 * num_freqs
+        q_extra = 2 if use_bridged_residual else 1
         self.clade_embed = nn.Embedding(num_clades, d_model)
         self.trait_embeds = nn.ModuleList([nn.Embedding(n, d_model) for n in (6, 4, 5, 5, 6)])
         self.bone_embed = nn.Sequential(nn.Linear(pos_dim + 3, d_model), nn.LayerNorm(d_model), nn.GELU())
@@ -185,7 +227,7 @@ class CrossAttentionSDFTransformer(nn.Module):
             activation="gelu", batch_first=True, norm_first=True,
         )
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_encoder_layers)
-        self.query_embed = nn.Sequential(nn.Linear(pos_dim + 1, d_model), nn.LayerNorm(d_model), nn.GELU())
+        self.query_embed = nn.Sequential(nn.Linear(pos_dim + q_extra, d_model), nn.LayerNorm(d_model), nn.GELU())
         self.decoder_blocks = nn.ModuleList(
             [CrossAttentionBlock(d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward) for _ in range(num_decoder_layers)]
         )
@@ -218,26 +260,68 @@ class CrossAttentionSDFTransformer(nn.Module):
         t_toks = [emb(trait_ids[:, i]).unsqueeze(1) for i, emb in enumerate(self.trait_embeds)]
         tokens = self.encoder(torch.cat([c_tok, *t_toks, b_tok], dim=1))
         min_bone_dist = torch.cdist(query_xyz, bone_xyz_norm[..., :3], p=2).min(dim=-1, keepdim=True).values
-        q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))
+        if self.use_bridged_residual:
+            bridged_sdf = compute_bridged_sdf(bone_xyz_norm[..., :3], query_xyz)
+            q_in = torch.cat([self._encode_pos(query_xyz), min_bone_dist, bridged_sdf], dim=-1)
+            base_sdf = bridged_sdf.squeeze(-1)
+        else:
+            q_in = torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1)
+            base_sdf = min_bone_dist.squeeze(-1)
+        q_tok = self.query_embed(q_in)
         for blk in self.decoder_blocks:
             q_tok = blk(q_tok, tokens)
         span = self.max_thickness - self.min_thickness
         thickness = self.min_thickness + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
-        return min_bone_dist.squeeze(-1) - thickness
+        return base_sdf - thickness
 
 
-def clamped_sdf_loss(pred_sdf: torch.Tensor, target_sdf: torch.Tensor, clamp_val: float = 0.2) -> torch.Tensor:
+def clamped_sdf_loss(
+    pred_sdf: torch.Tensor,
+    target_sdf: torch.Tensor,
+    clamp_val: float = 0.2,
+    under_weight: float = 2.0,
+) -> torch.Tensor:
     per_pt = F.smooth_l1_loss(pred_sdf, target_sdf, beta=0.05, reduction="none")
     weights = torch.where(target_sdf.abs() <= clamp_val, 1.0, 0.2)
+    if under_weight != 1.0:
+        under_mask = (target_sdf < 0.0) & (pred_sdf > target_sdf)
+        weights = torch.where(under_mask, weights * under_weight, weights)
     return (per_pt * weights).mean()
 
 
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+
+
+def _is_full_body_pts(b_pts: np.ndarray) -> bool:
+    centered = b_pts - b_pts.mean(axis=0)
+    eigvals, eigvecs = np.linalg.eigh(np.cov(centered.T))
+    order = np.argsort(eigvals)[::-1]
+    eigvals = eigvals[order]
+    pca = centered @ eigvecs[:, order]
+    radial = np.linalg.norm(pca[:, 1:], axis=1)
+    r_p95 = float(np.percentile(radial, 95))
+    r_p50 = max(float(np.percentile(radial, 50)), 1e-4)
+    aspect_12 = float(np.sqrt(eigvals[0] / max(eigvals[1], 1e-8)))
+    return (r_p95 / r_p50 > 1.85) or (aspect_12 > 2.2)
+
+
 class SpecimenDataset(Dataset):
-    def __init__(self, split_dir: Path, augment: bool = False, smoke_limit: int | None = None) -> None:
+    def __init__(
+        self,
+        split_dir: Path,
+        augment: bool = False,
+        smoke_limit: int | None = None,
+        interior_oversample: bool = False,
+    ) -> None:
         self.files = sorted(split_dir.glob("*.npz"))
         if smoke_limit is not None:
             self.files = self.files[:smoke_limit]
         self.augment = augment
+        self.interior_oversample = interior_oversample
+        self.is_full_body: list[bool] = []
+        for f in self.files:
+            with np.load(f) as data:
+                self.is_full_body.append(_is_full_body_pts(data["bone_points"].astype(np.float32)))
 
     def __len__(self) -> int:
         return len(self.files)
@@ -250,6 +334,14 @@ class SpecimenDataset(Dataset):
             q_sdf = data["query_sdf"].astype(np.float32)
             clade_id = int(data["clade_id"]) if "clade_id" in data else 0
             trait_ids = data["trait_ids"].astype(np.int64) if "trait_ids" in data else np.zeros(5, dtype=np.int64)
+
+        if self.interior_oversample and len(q_pts) >= 4096:
+            # Upweight interior GT flesh points (especially cavities) during training
+            probs = np.where(q_sdf < 0.0, 2.5, 1.0).astype(np.float64)
+            probs /= probs.sum()
+            sel = np.random.choice(len(q_pts), size=len(q_pts), replace=True, p=probs)
+            q_pts = q_pts[sel]
+            q_sdf = q_sdf[sel]
 
         if self.augment:
             theta = random.uniform(0, 2 * np.pi)
@@ -269,12 +361,12 @@ class SpecimenDataset(Dataset):
         )
 
 
-def eval_constant_dilation_baseline(val_loader: DataLoader, dilation: float = 0.15) -> float:
+def eval_constant_dilation_baseline(val_loader: DataLoader, dilation: float = 0.15, under_weight: float = 2.0) -> float:
     total = 0.0
     for bone_in, q_pts, q_sdf, _, _ in val_loader:
         dists = torch.cdist(q_pts, bone_in[..., :3], p=2).min(dim=-1).values
         pred_sdf = dists - dilation
-        total += float(clamped_sdf_loss(pred_sdf, q_sdf).item())
+        total += float(clamped_sdf_loss(pred_sdf, q_sdf, under_weight=under_weight).item())
     return total / max(1, len(val_loader))
 
 
@@ -287,6 +379,10 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--under-weight", type=float, default=2.0)
+    parser.add_argument("--full-body-weight", type=float, default=2.5)
+    parser.add_argument("--num-tokens", type=int, default=1024)
+    parser.add_argument("--no-bridged-residual", action="store_true")
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
@@ -301,20 +397,37 @@ def main() -> None:
         )
         ds_dir = Path(dl_dir)
 
-    train_ds = SpecimenDataset(ds_dir / "train", augment=True, smoke_limit=2 if args.smoke_test else None)
+    train_ds = SpecimenDataset(
+        ds_dir / "train",
+        augment=True,
+        smoke_limit=2 if args.smoke_test else None,
+        interior_oversample=True,
+    )
     val_ds = SpecimenDataset(ds_dir / "val", augment=False, smoke_limit=1 if args.smoke_test else None)
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise RuntimeError(f"Empty dataset split in {ds_dir}: train={len(train_ds)}, val={len(val_ds)}")
 
-    train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), shuffle=True)
+    weights = [args.full_body_weight if fb else 1.0 for fb in train_ds.is_full_body]
+    sampler = WeightedRandomSampler(weights, num_samples=len(train_ds), replacement=True)
+    n_fb = sum(train_ds.is_full_body)
+    print(f"Train split: {len(train_ds)} specimens ({n_fb} full-body upweighted {args.full_body_weight}x, {len(train_ds)-n_fb} head/partial)")
+
+    train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), sampler=sampler)
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
 
-    baseline_val = eval_constant_dilation_baseline(val_loader, dilation=0.15)
+    baseline_val = eval_constant_dilation_baseline(val_loader, dilation=0.15, under_weight=args.under_weight)
     print(f"Naive constant-dilation baseline val_loss = {baseline_val:.5f}")
 
-    model: nn.Module = CrossAttentionSDFTransformer().to(device) if args.arch == "transformer" else OsteoWrapNet().to(device)
+    model: nn.Module = (
+        CrossAttentionSDFTransformer(
+            num_tokens=args.num_tokens,
+            use_bridged_residual=not args.no_bridged_residual,
+        ).to(device)
+        if args.arch == "transformer"
+        else OsteoWrapNet().to(device)
+    )
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Arch={args.arch} | Params={n_params:,}")
+    print(f"Arch={args.arch} | Params={n_params:,} | bridged={not args.no_bridged_residual} | under_weight={args.under_weight}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     t_start = time.time()
 
@@ -346,7 +459,7 @@ def main() -> None:
             else:
                 pred = model(bone_in, q_pts)
             opt.zero_grad()
-            loss = clamped_sdf_loss(pred, q_sdf)
+            loss = clamped_sdf_loss(pred, q_sdf, under_weight=args.under_weight)
             loss.backward()
             opt.step()
             total_loss += float(loss.item())
@@ -366,7 +479,7 @@ def main() -> None:
                     pred = model(bone_in, q_pts, clade_ids=clade_id.to(device), trait_ids=trait_id.to(device))
                 else:
                     pred = model(bone_in, q_pts)
-                val_loss += float(clamped_sdf_loss(pred, q_sdf).item())
+                val_loss += float(clamped_sdf_loss(pred, q_sdf, under_weight=args.under_weight).item())
         val_loss /= max(1, len(val_loader))
         if val_loss < best_val:
             best_val = val_loss
@@ -385,7 +498,7 @@ def main() -> None:
     torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
     print(f"Saved checkpoint to {ckpt_path} (best_val={best_val:.5f}, train_time_s={train_time_s:.1f}s)")
 
-    # Evaluate Val Chamfer Distance (model vs. constant-dilation baseline)
+    # Evaluate Val Chamfer Distance & Cavity FN rate (model vs. constant-dilation baseline)
     model.eval()
     grid_res = 40
     g = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
@@ -398,15 +511,34 @@ def main() -> None:
         return float((d.min(dim=1).values.mean() + d.min(dim=0).values.mean()).item())
 
     model_cds, base_cds = [], []
+    cav_fn: dict[str, list[float]] = {"near_bone": [], "mid_flesh": [], "deep_cavity": []}
     with torch.no_grad():
         for bone_in, q_pts, q_sdf, clade_id, trait_id in val_loader:
+            b_in_dev = bone_in.to(device)
+            c_dev = clade_id.to(device)
+            t_dev = trait_id.to(device)
+            q_dev = q_pts.to(device)
+
+            # Cavity FN rate on GT inside points
+            q_preds = []
+            for i in range(0, q_dev.shape[1], 4096):
+                q_c = q_dev[:, i : i + 4096]
+                if args.arch == "transformer":
+                    q_preds.append(model(b_in_dev, q_c, clade_ids=c_dev, trait_ids=t_dev).squeeze(0))
+                else:
+                    q_preds.append(model(b_in_dev, q_c).squeeze(0))
+            q_pred_t = torch.cat(q_preds, dim=0)
+            min_bd = torch.cdist(q_dev, b_in_dev[..., :3], p=2).min(dim=-1).values.squeeze(0)
+            inside_gt = q_sdf.squeeze(0).to(device) < 0.0
+            for b_name, lo, hi in [("near_bone", 0.0, 0.08), ("mid_flesh", 0.08, 0.20), ("deep_cavity", 0.20, 9.9)]:
+                m = inside_gt & (min_bd >= lo) & (min_bd < hi)
+                if m.sum() >= 10:
+                    cav_fn[b_name].append(float((q_pred_t[m] > 0.0).float().mean().item()))
+
             gt_mask = q_sdf.squeeze(0).abs() < 0.04
             if gt_mask.sum() < 50:
                 continue
             gt_surf = q_pts.squeeze(0)[gt_mask].to(device)
-            b_in_dev = bone_in.to(device)
-            c_dev = clade_id.to(device)
-            t_dev = trait_id.to(device)
 
             # Model SDF grid
             preds = []
@@ -439,6 +571,7 @@ def main() -> None:
             f"Val Chamfer Distance | Model={np.mean(model_cds):.5f} (n={len(model_cds)}) "
             f"vs Baseline={np.mean(base_cds):.5f} (n={len(base_cds)})"
         )
+    print("Val Cavity FN rate:", {k: round(float(np.mean(v)), 3) for k, v in cav_fn.items() if v})
 
     hf_token = os.environ.get("HF_TOKEN")
     if hf_token:
