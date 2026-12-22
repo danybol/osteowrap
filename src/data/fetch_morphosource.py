@@ -26,8 +26,16 @@ ARCHOSAUR_QUERIES = [
     ("Anolis", "Squamata"),
     ("Sceloporus", "Squamata"),
     ("Iguana", "Squamata"),
+    ("Varanus", "Squamata"),
+    ("Gekko", "Squamata"),
     ("Ambystoma", "Amphibia"),
     ("Xenopus", "Amphibia"),
+    ("Rana", "Amphibia"),
+    ("Plethodon", "Amphibia"),
+    ("Chrysemys", "Testudines"),
+    ("Terrapene", "Testudines"),
+    ("Didelphis", "Mammalia"),
+    ("Rattus", "Mammalia"),
 ]
 
 DINO_QUERIES = [
@@ -44,7 +52,9 @@ ARCHOSAUR_TAXA_KEYWORDS = {
     "gallus", "anas", "anser", "columba", "struthio", "coturnix", "meleagris",
     "podiceps", "podilymbus", "dendragapus", "alectoris", "uria", "seiurus",
     "aves", "bird", "duck", "chicken", "pigeon", "ostrich", "quail", "crocodile",
-    "anolis", "sceloporus", "iguana", "ambystoma", "xenopus", "squamata", "lizard", "salamander",
+    "anolis", "sceloporus", "iguana", "varanus", "gekko", "squamata", "lizard",
+    "ambystoma", "xenopus", "rana", "plethodon", "salamander", "amphibia",
+    "chrysemys", "terrapene", "testudines", "turtle", "didelphis", "rattus", "mammalia",
 }
 
 EXCLUDE_TITLE_KEYWORDS = {

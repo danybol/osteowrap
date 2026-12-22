@@ -95,11 +95,13 @@ def sample_specimen_npz(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/mvp.yaml")
+    parser.add_argument("--taxonomic-holdout", action="store_true", help="Hold out all Aves & Crocodylia strictly for val")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text())
     dcfg = cfg["data"]
     meshes_dir = Path(dcfg["meshes_dir"])
+    raw_dir = Path(dcfg["raw_dir"])
     dataset_dir = Path(dcfg["dataset_dir"])
     rng = np.random.default_rng(dcfg["seed"])
 
@@ -109,9 +111,18 @@ def main() -> None:
     if not specimens:
         raise RuntimeError(f"No paired bone.ply/skin.ply found in {meshes_dir}")
 
-    perm = rng.permutation(len(specimens))
-    n_val = max(1, int(round(len(specimens) * dcfg["val_fraction"])))
-    val_indices = set(perm[:n_val].tolist())
+    val_indices: set[int] = set()
+    if args.taxonomic_holdout:
+        for idx, spec_dir in enumerate(specimens):
+            meta_p = raw_dir / spec_dir.name / "metadata.json"
+            clade = json.loads(meta_p.read_text()).get("clade", "") if meta_p.exists() else ""
+            if clade in {"Aves", "Crocodylia"}:
+                val_indices.add(idx)
+
+    if not val_indices:
+        perm = rng.permutation(len(specimens))
+        n_val = max(1, int(round(len(specimens) * dcfg["val_fraction"])))
+        val_indices = set(perm[:n_val].tolist())
 
     (dataset_dir / "train").mkdir(parents=True, exist_ok=True)
     (dataset_dir / "val").mkdir(parents=True, exist_ok=True)
@@ -137,6 +148,12 @@ def main() -> None:
         np.savez_compressed(out_npz, **arrays)
         manifest[split].append(spec_dir.name)
         print(f"[{split}] {spec_dir.name} -> {out_npz}")
+
+    for split in ("train", "val"):
+        keep = {f"{x}.npz" for x in manifest[split]}
+        for p in (dataset_dir / split).glob("*.npz"):
+            if p.name not in keep:
+                p.unlink()
 
     (dataset_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     print(f"Dataset built: {len(manifest['train'])} train, {len(manifest['val'])} val")
