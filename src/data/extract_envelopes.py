@@ -184,8 +184,8 @@ def extract_pair(
     otsu_low = float(threshold_otsu(fg)) if fg.size > 0 else 0.15
 
     skin_mask = None
-    for mult in (0.45, 0.70, 0.90):
-        skin_thresh = min(0.32, max(0.04, otsu_low * mult))
+    for mult in (0.45, 0.70, 0.90, 1.00):
+        skin_thresh = min(0.85, max(0.04, otsu_low * mult))
         cand = norm > skin_thresh
         cand = _largest_components(cand, min_rel_size=0.1, max_keep=1)
         cand = ndimage.binary_closing(cand, iterations=2)

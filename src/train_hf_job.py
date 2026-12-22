@@ -160,9 +160,9 @@ CLADE_TO_ID = {
 def compute_bridged_sdf(
     bone_xyz: torch.Tensor,
     query_xyz: torch.Tensor,
-    grid_res: int = 36,
+    grid_res: int = 48,
     bound: float = 1.55,
-    close_iters: int = 2,
+    close_iters: int = 1,
 ) -> torch.Tensor:
     b, _, _ = bone_xyz.shape
     device = bone_xyz.device
@@ -215,8 +215,8 @@ class CrossAttentionSDFTransformer(nn.Module):
         self.num_tokens = num_tokens
         self.num_freqs = num_freqs
         self.use_bridged_residual = use_bridged_residual
-        self.min_thickness = (-0.20 if use_bridged_residual else 0.02) if min_thickness is None else min_thickness
-        self.max_thickness = (0.35 if use_bridged_residual else 0.45) if max_thickness is None else max_thickness
+        self.min_thickness = 0.015 if min_thickness is None else min_thickness
+        self.max_thickness = (0.25 if use_bridged_residual else 0.45) if max_thickness is None else max_thickness
         pos_dim = 3 + 3 * 2 * num_freqs
         q_extra = 2 if use_bridged_residual else 1
         self.clade_embed = nn.Embedding(num_clades, d_model)
@@ -263,16 +263,14 @@ class CrossAttentionSDFTransformer(nn.Module):
         if self.use_bridged_residual:
             bridged_sdf = compute_bridged_sdf(bone_xyz_norm[..., :3], query_xyz)
             q_in = torch.cat([self._encode_pos(query_xyz), min_bone_dist, bridged_sdf], dim=-1)
-            base_sdf = bridged_sdf.squeeze(-1)
         else:
             q_in = torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1)
-            base_sdf = min_bone_dist.squeeze(-1)
         q_tok = self.query_embed(q_in)
         for blk in self.decoder_blocks:
             q_tok = blk(q_tok, tokens)
         span = self.max_thickness - self.min_thickness
         thickness = self.min_thickness + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
-        return base_sdf - thickness
+        return min_bone_dist.squeeze(-1) - thickness
 
 
 def clamped_sdf_loss(
@@ -336,8 +334,8 @@ class SpecimenDataset(Dataset):
             trait_ids = data["trait_ids"].astype(np.int64) if "trait_ids" in data else np.zeros(5, dtype=np.int64)
 
         if self.interior_oversample and len(q_pts) >= 4096:
-            # Upweight interior GT flesh points (especially cavities) during training
-            probs = np.where(q_sdf < 0.0, 2.5, 1.0).astype(np.float64)
+            # Mildly upweight interior GT flesh points without over-inflating
+            probs = np.where(q_sdf < 0.0, 1.25, 1.0).astype(np.float64)
             probs /= probs.sum()
             sel = np.random.choice(len(q_pts), size=len(q_pts), replace=True, p=probs)
             q_pts = q_pts[sel]
@@ -379,8 +377,8 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--under-weight", type=float, default=2.0)
-    parser.add_argument("--full-body-weight", type=float, default=2.5)
+    parser.add_argument("--under-weight", type=float, default=1.35)
+    parser.add_argument("--full-body-weight", type=float, default=1.5)
     parser.add_argument("--num-tokens", type=int, default=1024)
     parser.add_argument("--no-bridged-residual", action="store_true")
     parser.add_argument("--smoke-test", action="store_true")

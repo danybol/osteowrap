@@ -18,15 +18,26 @@ ARCHOSAUR_QUERIES = [
     ("Alligator", "Crocodylia"),
     ("Crocodylus", "Crocodylia"),
     ("Caiman", "Crocodylia"),
+    ("Osteolaemus", "Crocodylia"),
+    ("Gavialis", "Crocodylia"),
     ("Gallus", "Aves"),
     ("Anas", "Aves"),
     ("Columba", "Aves"),
     ("Struthio", "Aves"),
+    ("Dromaius", "Aves"),
+    ("Buteo", "Aves"),
+    ("Spheniscus", "Aves"),
+    ("Ardea", "Aves"),
     ("Aves", "Aves"),
     ("Anolis", "Squamata"),
     ("Sceloporus", "Squamata"),
     ("Iguana", "Squamata"),
     ("Varanus", "Squamata"),
+    ("Tupinambis", "Squamata"),
+    ("Pogona", "Squamata"),
+    ("Chamaeleo", "Squamata"),
+    ("Tiliqua", "Squamata"),
+    ("Heloderma", "Squamata"),
     ("Gekko", "Squamata"),
     ("Ambystoma", "Amphibia"),
     ("Xenopus", "Amphibia"),
@@ -34,8 +45,21 @@ ARCHOSAUR_QUERIES = [
     ("Plethodon", "Amphibia"),
     ("Chrysemys", "Testudines"),
     ("Terrapene", "Testudines"),
+    ("Chelydra", "Testudines"),
+    ("Trachemys", "Testudines"),
     ("Didelphis", "Mammalia"),
     ("Rattus", "Mammalia"),
+    ("Felis", "Mammalia"),
+    ("Canis", "Mammalia"),
+    ("Mustela", "Mammalia"),
+    ("Oryctolagus", "Mammalia"),
+    ("Cavia", "Mammalia"),
+    ("Erinaceus", "Mammalia"),
+    ("Dasypus", "Mammalia"),
+    ("Procyon", "Mammalia"),
+    ("Vulpes", "Mammalia"),
+    ("Sciurus", "Mammalia"),
+    ("Tupaia", "Mammalia"),
 ]
 
 DINO_QUERIES = [
@@ -49,29 +73,34 @@ DINO_QUERIES = [
 
 ARCHOSAUR_TAXA_KEYWORDS = {
     "alligator", "crocodyl", "caiman", "gavialis", "osteolaemus", "tomistoma",
-    "gallus", "anas", "anser", "columba", "struthio", "coturnix", "meleagris",
-    "podiceps", "podilymbus", "dendragapus", "alectoris", "uria", "seiurus",
-    "aves", "bird", "duck", "chicken", "pigeon", "ostrich", "quail", "crocodile",
-    "anolis", "sceloporus", "iguana", "varanus", "gekko", "squamata", "lizard",
+    "gallus", "anas", "anser", "columba", "struthio", "dromaius", "coturnix", "meleagris",
+    "buteo", "spheniscus", "ardea", "phalacrocorax", "podiceps", "podilymbus",
+    "dendragapus", "alectoris", "uria", "seiurus",
+    "aves", "bird", "duck", "chicken", "pigeon", "ostrich", "emu", "quail", "crocodile",
+    "anolis", "sceloporus", "iguana", "varanus", "tupinambis", "pogona", "chamaeleo",
+    "tiliqua", "heloderma", "gekko", "squamata", "lizard",
     "ambystoma", "xenopus", "rana", "plethodon", "salamander", "amphibia",
-    "chrysemys", "terrapene", "testudines", "turtle", "didelphis", "rattus", "mammalia",
+    "chrysemys", "terrapene", "chelydra", "trachemys", "testudines", "turtle",
+    "didelphis", "rattus", "felis", "canis", "mustela", "oryctolagus", "cavia",
+    "erinaceus", "dasypus", "procyon", "vulpes", "sciurus", "tupaia", "mammalia",
 }
 
 EXCLUDE_TITLE_KEYWORDS = {
     "humerus", "femur", "tibia", "fibula", "ulna", "radius", "rib", "tooth", "teeth",
-    "sesamoid", "fragment", "posterior part", "skeleton", "dry", "mri",
+    "molar", "mandibular", "foot", "hand", "phalanges", "vertebra", "carpal", "tarsal",
+    "clavicle", "scapula", "sesamoid", "fragment", "posterior part", "skeleton", "dry", "mri",
 }
 
 
 def _score_ct_item(item: Any) -> int:
     title = str(getattr(item, "title", "") or "").lower()
     score = 0
-    if "full body" in title or "whole body" in title or "entire individual" in title:
-        score += 12
+    if "full body" in title or "whole body" in title or "entire individual" in title or "postcranial" in title:
+        score += 20
+    if "head" in title or "skull" in title or "cranium" in title or "mandible" in title:
+        score -= 8
     if "wet specimen" in title or "alcohol" in title or "ethanol" in title:
-        score += 6
-    if "head" in title or "skull" in title:
-        score += 3
+        score -= 3
     if "stained" in title or "dice" in title:
         score += 2
     if any(bad in title for bad in EXCLUDE_TITLE_KEYWORDS):
@@ -88,7 +117,7 @@ def fetch_archosaur_cts(
     raw_dir: Path,
     skipped_log: Path,
     target_count: int = 25,
-    max_bytes: int = 600 * 1024 * 1024,
+    max_bytes: int = 2000 * 1024 * 1024,
     api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     api_key = api_key or os.environ.get("MORPHOSOURCE_API_KEY")
@@ -151,12 +180,17 @@ def fetch_archosaur_cts(
         except Exception:
             skipped_by_id = {}
 
+    existing_ids: set[str] = set()
+    for split_p in (Path("data/dataset_full/train"), Path("data/dataset_full/val")):
+        if split_p.exists():
+            existing_ids.update(p.stem for p in split_p.glob("*.npz"))
+
     raw_dir.mkdir(parents=True, exist_ok=True)
     for cand in sorted_candidates:
         if len(downloaded) >= target_count:
             break
         mid = cand["id"]
-        if mid in skipped_by_id:
+        if mid in skipped_by_id or mid in existing_ids:
             continue
         spec_dir = raw_dir / mid
         zip_path = spec_dir / f"{mid}.zip"

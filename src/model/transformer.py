@@ -44,13 +44,13 @@ import torch.nn.functional as F
 def compute_bridged_sdf(
     bone_xyz: torch.Tensor,
     query_xyz: torch.Tensor,
-    grid_res: int = 36,
+    grid_res: int = 48,
     bound: float = 1.55,
-    close_iters: int = 2,
+    close_iters: int = 1,
 ) -> torch.Tensor:
-    """Coarse morphological-close (bridged) bone-envelope SDF in pure PyTorch.
+    """Fine morphological-close (bridged) bone-envelope SDF in pure PyTorch.
 
-    Bridges ribcages, pelvises, and splayed joints so interior cavities have negative SDF.
+    Bridges ribcages and pelvises (~0.13 radius) without fusing limbs, tusks, or neck/frill.
     Returns shape (B, Q, 1).
     """
     b, _, _ = bone_xyz.shape
@@ -112,8 +112,8 @@ class CrossAttentionSDFTransformer(nn.Module):
         self.num_tokens = num_tokens
         self.num_freqs = num_freqs
         self.use_bridged_residual = use_bridged_residual
-        self.min_thickness = (-0.20 if use_bridged_residual else 0.02) if min_thickness is None else min_thickness
-        self.max_thickness = (0.35 if use_bridged_residual else 0.45) if max_thickness is None else max_thickness
+        self.min_thickness = 0.015 if min_thickness is None else min_thickness
+        self.max_thickness = (0.25 if use_bridged_residual else 0.45) if max_thickness is None else max_thickness
         pos_dim = 3 + 3 * 2 * num_freqs
         q_extra = 2 if use_bridged_residual else 1
 
@@ -203,10 +203,8 @@ class CrossAttentionSDFTransformer(nn.Module):
         if self.use_bridged_residual:
             bridged_sdf = compute_bridged_sdf(bone_xyz_norm[..., :3], query_xyz)
             q_in = torch.cat([self._encode_pos(query_xyz), min_bone_dist, bridged_sdf], dim=-1)
-            base_sdf = bridged_sdf.squeeze(-1)
         else:
             q_in = torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1)
-            base_sdf = min_bone_dist.squeeze(-1)
 
         q_tok = self.query_embed(q_in)
         for blk in self.decoder_blocks:
@@ -214,7 +212,7 @@ class CrossAttentionSDFTransformer(nn.Module):
 
         span = self.max_thickness - self.min_thickness
         thickness = self.min_thickness + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
-        return base_sdf - thickness
+        return min_bone_dist.squeeze(-1) - thickness
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
