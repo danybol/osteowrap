@@ -101,3 +101,34 @@ def test_transformer_param_budget_and_forward() -> None:
     out_unk = model(bone_in, q_pts)
     assert out_unk.shape == (1, 256)
     assert not torch.allclose(out, out_unk)
+
+
+def test_reveal_spin_gif(tmp_path: Path) -> None:
+    from PIL import Image
+    from src.visualize import build_reveal_spin_gif
+
+    bone = trimesh.creation.icosphere(subdivisions=1, radius=0.4)
+    skin = trimesh.creation.icosphere(subdivisions=1, radius=0.6)
+    bone_p = tmp_path / "bone.ply"
+    skin_p = tmp_path / "skin.ply"
+    out_gif = tmp_path / "reveal.gif"
+    bone.export(bone_p)
+    skin.export(skin_p)
+
+    res = build_reveal_spin_gif(
+        out_gif=out_gif,
+        bone_path=bone_p,
+        env_path=skin_p,
+        taubin_iters=0,
+        title="TestDino",
+        palette="trex",
+        n_skel=2,
+        n_reveal=2,
+        n_solidify=2,
+        n_orbit=2,
+        subdivide_skin=False,
+    )
+    assert res.exists()
+    with Image.open(res) as im:
+        assert getattr(im, "n_frames", 1) == 8
+
