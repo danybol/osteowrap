@@ -1,0 +1,528 @@
+{
+  "standing_skeleton_ply": "dino_rl/assets/trex/standing_skeleton.ply",
+  "segments": {
+    "pelvis": {
+      "mesh_file": "meshes/pelvis.stl",
+      "origin_world": [
+        -0.96714,
+        0.02175,
+        2.82894
+      ],
+      "num_faces": 51685,
+      "bounds_local": [
+        [
+          -0.91364,
+          -0.49876,
+          -1.07598
+        ],
+        [
+          0.73739,
+          0.96547,
+          0.75463
+        ]
+      ],
+      "bounds_world": [
+        [
+          -1.88077,
+          -0.47701,
+          1.75296
+        ],
+        [
+          -0.22974,
+          0.98722,
+          3.58357
+        ]
+      ]
+    },
+    "torso": {
+      "mesh_file": "meshes/torso.stl",
+      "origin_world": [
+        -0.25,
+        0.0,
+        2.55
+      ],
+      "num_faces": 92594,
+      "bounds_local": [
+        [
+          -0.02371,
+          -0.62931,
+          -1.7188
+        ],
+        [
+          1.52182,
+          1.35841,
+          1.0149
+        ]
+      ],
+      "bounds_world": [
+        [
+          -0.27371,
+          -0.62931,
+          0.8312
+        ],
+        [
+          1.27182,
+          1.35841,
+          3.5649
+        ]
+      ]
+    },
+    "neck_head_frill": {
+      "mesh_file": "meshes/neck_head_frill.stl",
+      "origin_world": [
+        1.25,
+        0.0,
+        2.35
+      ],
+      "num_faces": 63053,
+      "bounds_local": [
+        [
+          -0.01694,
+          -0.27052,
+          -1.4482
+        ],
+        [
+          1.38472,
+          0.9212,
+          0.81806
+        ]
+      ],
+      "bounds_world": [
+        [
+          1.23306,
+          -0.27052,
+          0.9018
+        ],
+        [
+          2.63472,
+          0.9212,
+          3.16806
+        ]
+      ]
+    },
+    "tail_1": {
+      "mesh_file": "meshes/tail_1.stl",
+      "origin_world": [
+        -1.85,
+        0.0,
+        2.75
+      ],
+      "num_faces": 29912,
+      "bounds_local": [
+        [
+          -1.3964,
+          -0.60159,
+          -2.45033
+        ],
+        [
+          0.1144,
+          0.2107,
+          0.6144
+        ]
+      ],
+      "bounds_world": [
+        [
+          -3.2464,
+          -0.60159,
+          0.29967
+        ],
+        [
+          -1.7356,
+          0.2107,
+          3.3644
+        ]
+      ]
+    },
+    "tail_2": {
+      "mesh_file": "meshes/tail_2.stl",
+      "origin_world": [
+        -3.3,
+        -0.25011,
+        2.74208
+      ],
+      "num_faces": 26637,
+      "bounds_local": [
+        [
+          -1.10855,
+          -1.66661,
+          -0.53353
+        ],
+        [
+          0.12484,
+          -0.21002,
+          0.32002
+        ]
+      ],
+      "bounds_world": [
+        [
+          -4.40855,
+          -1.91672,
+          2.20855
+        ],
+        [
+          -3.17516,
+          -0.46013,
+          3.06209
+        ]
+      ]
+    },
+    "tail_3": {
+      "mesh_file": "meshes/tail_3.stl",
+      "origin_world": [
+        -4.9,
+        -0.99239,
+        2.69318
+      ],
+      "num_faces": 20609,
+      "bounds_local": [
+        [
+          -0.36846,
+          -3.73616,
+          -0.14021
+        ],
+        [
+          0.53625,
+          -0.82228,
+          0.28858
+        ]
+      ],
+      "bounds_world": [
+        [
+          -5.26846,
+          -4.72856,
+          2.55297
+        ],
+        [
+          -4.36375,
+          -1.81467,
+          2.98176
+        ]
+      ]
+    },
+    "hl_upper": {
+      "mesh_file": "meshes/hl_upper.stl",
+      "origin_world": [
+        -0.87112,
+        0.0626,
+        1.83214
+      ],
+      "num_faces": 3750,
+      "bounds_local": [
+        [
+          -0.71589,
+          -0.3515,
+          -0.6479
+        ],
+        [
+          0.64793,
+          0.86468,
+          0.0
+        ]
+      ],
+      "bounds_world": [
+        [
+          -1.58701,
+          -0.2889,
+          1.18424
+        ],
+        [
+          -0.22319,
+          0.92728,
+          1.83214
+        ]
+      ]
+    },
+    "hl_lower": {
+      "mesh_file": "meshes/hl_lower.stl",
+      "origin_world": [
+        -1.6547,
+        -0.22195,
+        1.2188
+      ],
+      "num_faces": 1719,
+      "bounds_local": [
+        [
+          -0.12064,
+          -0.06958,
+          -0.71527
+        ],
+        [
+          0.30393,
+          0.09798,
+          0.0
+        ]
+      ],
+      "bounds_world": [
+        [
+          -1.77534,
+          -0.29152,
+          0.50353
+        ],
+        [
+          -1.35077,
+          -0.12397,
+          1.2188
+        ]
+      ]
+    },
+    "hl_foot": {
+      "mesh_file": "meshes/hl_foot.stl",
+      "origin_world": [
+        -1.57357,
+        -0.17833,
+        0.57681
+      ],
+      "num_faces": 2285,
+      "bounds_local": [
+        [
+          -0.28599,
+          -0.1145,
+          -0.57681
+        ],
+        [
+          0.53624,
+          0.15258,
+          0.0
+        ]
+      ],
+      "bounds_world": [
+        [
+          -1.85956,
+          -0.29283,
+          0.0
+        ],
+        [
+          -1.03732,
+          -0.02576,
+          0.57681
+        ]
+      ]
+    },
+    "hr_upper": {
+      "mesh_file": "meshes/hr_upper.stl",
+      "origin_world": [
+        -1.05635,
+        -0.35759,
+        1.81071
+      ],
+      "num_faces": 2398,
+      "bounds_local": [
+        [
+          -0.53569,
+          -0.16755,
+          -0.62493
+        ],
+        [
+          0.30885,
+          0.10194,
+          0.0
+        ]
+      ],
+      "bounds_world": [
+        [
+          -1.59204,
+          -0.52513,
+          1.18577
+        ],
+        [
+          -0.7475,
+          -0.25565,
+          1.81071
+        ]
+      ]
+    },
+    "hr_lower": {
+      "mesh_file": "meshes/hr_lower.stl",
+      "origin_world": [
+        -1.64838,
+        -0.3603,
+        1.21246
+      ],
+      "num_faces": 2607,
+      "bounds_local": [
+        [
+          -0.15365,
+          -0.09505,
+          -0.68443
+        ],
+        [
+          0.33785,
+          0.10487,
+          0.0
+        ]
+      ],
+      "bounds_world": [
+        [
+          -1.80203,
+          -0.45536,
+          0.52803
+        ],
+        [
+          -1.31052,
+          -0.25543,
+          1.21246
+        ]
+      ]
+    },
+    "hr_foot": {
+      "mesh_file": "meshes/hr_foot.stl",
+      "origin_world": [
+        -1.51489,
+        -0.37479,
+        0.5744
+      ],
+      "num_faces": 2748,
+      "bounds_local": [
+        [
+          -0.21627,
+          -0.19015,
+          -0.5744
+        ],
+        [
+          0.51563,
+          0.12024,
+          0.0
+        ]
+      ],
+      "bounds_world": [
+        [
+          -1.73116,
+          -0.56494,
+          0.0
+        ],
+        [
+          -0.99926,
+          -0.25455,
+          0.5744
+        ]
+      ]
+    }
+  },
+  "hierarchy": {
+    "pelvis": {
+      "parent": null
+    },
+    "torso": {
+      "parent": "pelvis",
+      "joint_type": "ball",
+      "range_deg": [
+        -15,
+        15
+      ]
+    },
+    "neck_head_frill": {
+      "parent": "torso",
+      "joint_type": "ball",
+      "range_deg": [
+        -25,
+        25
+      ]
+    },
+    "tail_1": {
+      "parent": "pelvis",
+      "joint_type": "ball",
+      "range_deg": [
+        -25,
+        25
+      ]
+    },
+    "tail_2": {
+      "parent": "tail_1",
+      "joint_type": "ball",
+      "range_deg": [
+        -30,
+        30
+      ]
+    },
+    "tail_3": {
+      "parent": "tail_2",
+      "joint_type": "ball",
+      "range_deg": [
+        -35,
+        35
+      ]
+    },
+    "hl_upper": {
+      "parent": "pelvis",
+      "joint_type": "hinge",
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "range_deg": [
+        -40,
+        40
+      ]
+    },
+    "hl_lower": {
+      "parent": "hl_upper",
+      "joint_type": "hinge",
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "range_deg": [
+        -25,
+        45
+      ]
+    },
+    "hl_foot": {
+      "parent": "hl_lower",
+      "joint_type": "hinge",
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "range_deg": [
+        -25,
+        25
+      ]
+    },
+    "hr_upper": {
+      "parent": "pelvis",
+      "joint_type": "hinge",
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "range_deg": [
+        -40,
+        40
+      ]
+    },
+    "hr_lower": {
+      "parent": "hr_upper",
+      "joint_type": "hinge",
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "range_deg": [
+        -25,
+        45
+      ]
+    },
+    "hr_foot": {
+      "parent": "hr_lower",
+      "joint_type": "hinge",
+      "axis": [
+        0,
+        1,
+        0
+      ],
+      "range_deg": [
+        -25,
+        25
+      ]
+    }
+  },
+  "foot_segments": [
+    "hl_foot",
+    "hr_foot"
+  ]
+}

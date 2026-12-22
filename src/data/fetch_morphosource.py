@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,59 @@ import morphosource
 import morphosource.download as ms_dl
 from morphosource.exceptions import RestrictedDownloadError
 import yaml
+
+
+def _gdrive_bin() -> str | None:
+    return shutil.which("gdrive")
+
+
+def _list_drive_cache(folder_id: str | None) -> dict[str, str]:
+    """Return {filename: file_id} for cached raw CT archives in Google Drive."""
+    if not folder_id or not _gdrive_bin():
+        return {}
+    try:
+        res = subprocess.run(
+            ["gdrive", "readonly", "ls", folder_id, "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        items = json.loads(res.stdout or "[]")
+        return {str(it["name"]): str(it["id"]) for it in items if "name" in it and "id" in it}
+    except Exception as exc:
+        print(f"[warn] Could not list Drive raw_cts cache ({folder_id}): {exc}")
+        return {}
+
+
+def _download_from_drive(file_id: str, out_path: Path) -> bool:
+    if not _gdrive_bin():
+        return False
+    try:
+        subprocess.run(
+            ["gdrive", "readonly", "download", file_id, "--out", str(out_path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return out_path.exists() and out_path.stat().st_size > 0
+    except Exception as exc:
+        print(f"[warn] Drive cache download failed ({file_id}): {exc}")
+        return False
+
+
+def _upload_to_drive(file_path: Path, folder_id: str | None) -> None:
+    if not folder_id or not _gdrive_bin() or not file_path.exists():
+        return
+    try:
+        subprocess.run(
+            ["gdrive", "mutate", "upload", str(file_path), "--parent", folder_id],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(f"Cached {file_path.name} to Google Drive raw_cts ({folder_id})")
+    except Exception as exc:
+        print(f"[warn] Drive cache upload failed for {file_path.name}: {exc}")
 
 ARCHOSAUR_QUERIES = [
     ("Alligator", "Crocodylia"),
@@ -119,10 +174,15 @@ def fetch_archosaur_cts(
     target_count: int = 25,
     max_bytes: int = 2000 * 1024 * 1024,
     api_key: str | None = None,
+    drive_cache_folder: str | None = None,
 ) -> list[dict[str, Any]]:
     api_key = api_key or os.environ.get("MORPHOSOURCE_API_KEY")
     if not api_key:
         raise RuntimeError("MORPHOSOURCE_API_KEY environment variable is required.")
+
+    drive_cache = _list_drive_cache(drive_cache_folder)
+    if drive_cache_folder and drive_cache:
+        print(f"Found {len(drive_cache)} cached files in Drive raw_cts ({drive_cache_folder}).")
 
     cfg = morphosource.DownloadConfig(
         api_key=api_key,
@@ -207,8 +267,13 @@ def fetch_archosaur_cts(
 
         spec_dir.mkdir(parents=True, exist_ok=True)
         try:
-            print(f"Downloading CT {mid} ({cand['clade']} | {cand['title'][:50]})...")
-            ms_dl.download_media_bundle(mid, str(zip_path), cfg)
+            cached_id = drive_cache.get(f"{mid}.zip")
+            if cached_id and _download_from_drive(cached_id, zip_path):
+                print(f"Restored CT {mid} from Google Drive cache ({cached_id}).")
+            else:
+                print(f"Downloading CT {mid} ({cand['clade']} | {cand['title'][:50]})...")
+                ms_dl.download_media_bundle(mid, str(zip_path), cfg)
+                _upload_to_drive(zip_path, drive_cache_folder)
             with zipfile.ZipFile(zip_path, "r") as zf:
                 zf.extractall(spec_dir / "extracted")
             zip_path.unlink(missing_ok=True)
@@ -293,16 +358,23 @@ def main() -> None:
     parser.add_argument("--config", default="configs/mvp.yaml")
     parser.add_argument("--target", type=int, default=None)
     parser.add_argument("--dino-count", type=int, default=2)
+    parser.add_argument("--max-mb", type=int, default=600, help="Max CT bundle size in MB")
+    parser.add_argument("--drive-cache-folder", default=None, help="Override Drive raw_cts folder ID")
+    parser.add_argument("--no-drive-cache", action="store_true", help="Disable Google Drive raw CT caching")
     args = parser.parse_args()
 
     cfg = yaml.safe_load(Path(args.config).read_text())
     data_cfg = cfg["data"]
+    drive_folders = cfg.get("project", {}).get("drive_folders", {})
+    drive_cache_folder = None if args.no_drive_cache else (args.drive_cache_folder or drive_folders.get("raw_cts"))
     target = args.target or data_cfg["target_specimens"]
 
     fetch_archosaur_cts(
         raw_dir=Path(data_cfg["raw_dir"]),
         skipped_log=Path(data_cfg["skipped_log"]),
         target_count=target,
+        max_bytes=args.max_mb * 1024 * 1024,
+        drive_cache_folder=drive_cache_folder,
     )
     fetch_dinosaur_meshes(
         dino_dir=Path(data_cfg["raw_dir"]) / "_dinos",
