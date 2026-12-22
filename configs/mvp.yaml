@@ -1,0 +1,38 @@
+project:
+  name: osteowrap
+  drive_root_id: "10BlvBVUT3oVajbbe1OKkLBRR4UzpXTBX"
+  drive_folders:
+    data: "1Bje1c3hTebhg18y6hLjihgrPbYtkEPu1"
+    qc: "1kiNsvonfw3Jgpe8h18zkCtXKzlGec9PB"
+    checkpoints: "1pdHwZRph_htpGyr0P9Gt1kf2zagori_h"
+    outputs: "1ZRwr4zq4kp6Qc5mnwNDbp2o-CwtQKI7i"
+
+data:
+  raw_dir: "data/raw"
+  meshes_dir: "data/meshes"
+  qc_dir: "data/qc"
+  dataset_dir: "data/dataset"
+  skipped_log: "data/skipped.json"
+  target_specimens: 25
+  min_specimens: 10
+  max_volume_dim: 256
+  bone_points: 4096
+  query_points: 16384
+  target_faces: 30000
+  val_fraction: 0.2
+  seed: 42
+
+model:
+  latent_dim: 128
+  local_k: 16
+  hidden_dim: 256
+  sdf_clamp: 0.2
+  loss_type: "smooth_l1"
+
+training:
+  batch_size: 4
+  lr: 1.0e-3
+  epochs: 100
+  hf_flavor: "a10g-small"
+  hf_timeout: "30m"
+  hf_repo_id: "danybol/osteowrap-mvp"
