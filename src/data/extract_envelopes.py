@@ -182,7 +182,7 @@ def _decimate_mesh(verts: np.ndarray, faces: np.ndarray, target_faces: int) -> t
 
 
 def _is_jar_artifact(mask: np.ndarray) -> bool:
-    """Detect if the extracted skin mask is a CT container/jar filling the volume."""
+    """Detect if the extracted skin mask is a CT container/jar/bore filling the volume."""
     vol_frac = float(mask.mean())
     if vol_frac > 0.60:
         return True
@@ -193,7 +193,16 @@ def _is_jar_artifact(mask: np.ndarray) -> bool:
         mask[:, :, 0], mask[:, :, -1],
     ]
     border_frac = float(np.mean([f.mean() for f in faces]))
-    return border_frac > 0.35
+    if border_frac > 0.35:
+        return True
+    # Catch cylindrical CT-bore / jar artifacts that stay inside the square FOV
+    if mask.shape[0] >= 16:
+        slice_fracs = mask.reshape(mask.shape[0], -1).mean(axis=1)
+        mean_sf = float(slice_fracs.mean())
+        if mean_sf > 0.20 and float(slice_fracs[0]) > 0.20 and float(slice_fracs[-1]) > 0.20:
+            if float(slice_fracs.std()) / max(mean_sf, 1e-6) < 0.12:
+                return True
+    return False
 
 
 def _drop_ct_bed(mask: np.ndarray, norm: np.ndarray, skin_thresh: float) -> np.ndarray:
