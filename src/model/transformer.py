@@ -106,7 +106,7 @@ class CrossAttentionSDFTransformer(nn.Module):
         for blk in self.decoder_blocks:
             q_tok = blk(q_tok, b_tok)
 
-        thickness = F.softplus(self.head(q_tok).squeeze(-1))
+        thickness = 0.45 * torch.sigmoid(self.head(q_tok).squeeze(-1))
         return min_bone_dist.squeeze(-1) - thickness
 
     def count_parameters(self) -> int:

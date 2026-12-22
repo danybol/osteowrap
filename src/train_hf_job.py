@@ -195,7 +195,7 @@ class CrossAttentionSDFTransformer(nn.Module):
         q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))
         for blk in self.decoder_blocks:
             q_tok = blk(q_tok, b_tok)
-        return min_bone_dist.squeeze(-1) - F.softplus(self.head(q_tok).squeeze(-1))
+        return min_bone_dist.squeeze(-1) - 0.45 * torch.sigmoid(self.head(q_tok).squeeze(-1))
 
 
 class SpecimenDataset(Dataset):
