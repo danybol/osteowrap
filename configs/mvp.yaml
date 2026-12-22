@@ -35,4 +35,4 @@ training:
   epochs: 100
   hf_flavor: "a10g-small"
   hf_timeout: "30m"
-  hf_repo_id: "danybol/osteowrap-mvp"
+  hf_repo_id: "Danybol2/osteowrap-mvp"

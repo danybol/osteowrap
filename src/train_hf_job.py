@@ -18,7 +18,7 @@ import os
 from pathlib import Path
 import random
 
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, snapshot_download
 import numpy as np
 from skimage.measure import marching_cubes
 import torch
@@ -159,10 +159,20 @@ class SpecimenDataset(Dataset):
         return torch.from_numpy(bone_in), torch.from_numpy(q_pts), torch.from_numpy(q_sdf)
 
 
+def eval_constant_dilation_baseline(val_loader: DataLoader, dilation: float = 0.15) -> float:
+    total = 0.0
+    for bone_in, q_pts, q_sdf in val_loader:
+        dists = torch.cdist(q_pts, bone_in[..., :3], p=2).min(dim=-1).values
+        pred_sdf = dists - dilation
+        total += float(F.smooth_l1_loss(pred_sdf, torch.clamp(q_sdf, -0.2, 0.2), beta=0.05).item())
+    return total / max(1, len(val_loader))
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset-dir", default="data/dataset")
-    parser.add_argument("--hf-repo", default="danybol/osteowrap-mvp")
+    parser.add_argument("--hf-dataset", default=None, help="HF dataset repo ID (e.g. danybol/osteowrap-dataset)")
+    parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -172,11 +182,22 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ds_dir = Path(args.dataset_dir)
+    if args.hf_dataset and not ds_dir.exists():
+        dl_dir = snapshot_download(
+            repo_id=args.hf_dataset,
+            repo_type="dataset",
+            token=os.environ.get("HF_TOKEN"),
+        )
+        ds_dir = Path(dl_dir)
+
     train_ds = SpecimenDataset(ds_dir / "train", augment=True, smoke_limit=2 if args.smoke_test else None)
     val_ds = SpecimenDataset(ds_dir / "val", augment=False, smoke_limit=1 if args.smoke_test else None)
 
     train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, max(1, len(train_ds))), shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
+
+    baseline_val = eval_constant_dilation_baseline(val_loader, dilation=0.15)
+    print(f"Naive constant-dilation baseline val_loss = {baseline_val:.5f}")
 
     model = OsteoWrapNet().to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -221,6 +242,55 @@ def main() -> None:
     ckpt_path = out_dir / ckpt_name
     torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
     print(f"Saved checkpoint to {ckpt_path}")
+
+    # Evaluate Val Chamfer Distance (model vs. constant-dilation baseline)
+    model.eval()
+    grid_res = 40
+    g = np.linspace(-1.4, 1.4, grid_res, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
+    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    step_sz = (g[-1] - g[0]) / (grid_res - 1)
+
+    def _chamfer(a: torch.Tensor, b: torch.Tensor) -> float:
+        d = torch.cdist(a, b, p=2)
+        return float((d.min(dim=1).values.mean() + d.min(dim=0).values.mean()).item())
+
+    model_cds, base_cds = [], []
+    with torch.no_grad():
+        for bone_in, q_pts, q_sdf in val_loader:
+            gt_mask = q_sdf.squeeze(0).abs() < 0.04
+            if gt_mask.sum() < 50:
+                continue
+            gt_surf = q_pts.squeeze(0)[gt_mask].to(device)
+            b_in_dev = bone_in.to(device)
+
+            # Model SDF grid
+            preds = []
+            for i in range(0, len(grid_pts), 16384):
+                c = torch.from_numpy(grid_pts[i : i + 16384]).unsqueeze(0).to(device)
+                preds.append(model(b_in_dev, c).squeeze(0).cpu().numpy())
+            m_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
+            if m_grid.min() < 0.0 < m_grid.max():
+                mv, _, _, _ = marching_cubes(m_grid, level=0.0)
+                mv_t = torch.from_numpy((mv * step_sz + g[0]).astype(np.float32)).to(device)
+                model_cds.append(_chamfer(mv_t, gt_surf))
+
+            # Baseline constant-dilation SDF grid (0.15)
+            b_xyz = b_in_dev[0, :, :3]
+            bdists = []
+            for i in range(0, len(grid_pts), 16384):
+                c = torch.from_numpy(grid_pts[i : i + 16384]).to(device)
+                bdists.append((torch.cdist(c, b_xyz, p=2).min(dim=-1).values - 0.15).cpu().numpy())
+            b_grid = np.concatenate(bdists, axis=0).reshape(grid_res, grid_res, grid_res)
+            if b_grid.min() < 0.0 < b_grid.max():
+                bv, _, _, _ = marching_cubes(b_grid, level=0.0)
+                bv_t = torch.from_numpy((bv * step_sz + g[0]).astype(np.float32)).to(device)
+                base_cds.append(_chamfer(bv_t, gt_surf))
+
+    if model_cds and base_cds:
+        print(
+            f"Val Chamfer Distance | Model={np.mean(model_cds):.5f} vs Baseline={np.mean(base_cds):.5f}"
+        )
 
     hf_token = os.environ.get("HF_TOKEN")
     if hf_token:
