@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from src.model.geometry import build_orthonormal_frames, compute_rms_params, normalize_by_rms
+from src.model.geometry import build_orthonormal_frames, compute_rms_params, normalize_by_rms, smooth_min_cdist
 from src.model.transformer import CrossAttentionBlock
 
 
@@ -248,7 +248,7 @@ class CVAEEikonalSDF(nn.Module):
 
     def decode_queries(self, ctx: dict[str, torch.Tensor], query_xyz: torch.Tensor) -> torch.Tensor:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
-        min_bone_dist = torch.cdist(q_rms, ctx["b_xyz_rms"], p=2).min(dim=-1, keepdim=True).values  # (B, Q, 1)
+        min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.02)
 
         # Nearest anchor local-frame offset
         a_dists = torch.cdist(q_rms, ctx["anchor_xyz"], p=2)

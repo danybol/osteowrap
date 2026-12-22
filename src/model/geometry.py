@@ -136,18 +136,27 @@ def compute_bridged_sdf_rms(
 
     out_dists = []
     step_sz = (2.0 * extent) / (grid_res - 1)
+    tau = 0.02
     for i in range(b):
         nz = torch.nonzero(boundary[i, 0], as_tuple=False)  # (K, 3)
         if nz.shape[0] == 0:
-            d = torch.cdist(query_xyz_rms[i], bone_xyz_rms[i], p=2).min(dim=-1).values
+            dists = torch.cdist(query_xyz_rms[i], bone_xyz_rms[i], p=2)
         else:
             if nz.shape[0] > 4096:
                 perm = torch.randperm(nz.shape[0], device=device)[:4096]
                 nz = nz[perm]
             surf_pts = (nz.to(dtype) * step_sz) - extent
-            d = torch.cdist(query_xyz_rms[i], surf_pts, p=2).min(dim=-1).values
+            dists = torch.cdist(query_xyz_rms[i], surf_pts, p=2)
+        d = -tau * torch.logsumexp(-dists / tau, dim=-1)
         signed_d = torch.where(q_occ[i] > 0.5, -d, d)
         out_dists.append(signed_d)
 
     return torch.stack(out_dists, dim=0).unsqueeze(-1)
+
+
+def smooth_min_cdist(query: torch.Tensor, ref: torch.Tensor, tau: float = 0.02) -> torch.Tensor:
+    """Smooth differentiable approximation to cdist(query, ref).min(dim=-1).values for Eikonal stability."""
+    dists = torch.cdist(query, ref, p=2)
+    return -tau * torch.logsumexp(-dists / tau, dim=-1, keepdim=True)
+
 

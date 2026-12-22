@@ -321,7 +321,7 @@ def main() -> None:
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
