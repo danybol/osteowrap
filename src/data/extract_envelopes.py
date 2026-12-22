@@ -272,7 +272,7 @@ def main() -> None:
             extracted += 1
             continue
         try:
-            vol, spacing = load_ct_volume(spec_dir)
+            vol, spacing = load_ct_volume(spec_dir, max_slices=dcfg["max_volume_dim"])
             vol_ds, spacing_ds = downsample_volume(vol, spacing, max_dim=dcfg["max_volume_dim"])
             bone_mesh, skin_mesh = extract_pair(vol_ds, spacing_ds, target_faces=dcfg["target_faces"])
             out_spec.mkdir(parents=True, exist_ok=True)

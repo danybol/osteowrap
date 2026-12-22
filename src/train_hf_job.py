@@ -19,7 +19,7 @@ from pathlib import Path
 import random
 import time
 
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 import numpy as np
 from skimage.measure import marching_cubes
 import torch
@@ -288,6 +288,8 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--save-every", type=int, default=15, help="Save & upload latest/best checkpoint every N epochs")
+    parser.add_argument("--resume", action="store_true", help="Resume from <prefix>-latest.pt in --hf-repo if available")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
 
@@ -320,6 +322,9 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    prefix = "osteowrap-transformer" if args.arch == "transformer" else "osteowrap"
+    hf_token = os.environ.get("HF_TOKEN")
+    hf_api = HfApi(token=hf_token) if hf_token else None
 
     max_steps = 20 if args.smoke_test else None
     step = 0
@@ -327,8 +332,34 @@ def main() -> None:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
     best_val = float("inf")
     best_state = None
+    start_epoch = 1
 
-    for epoch in range(1, epochs + 1):
+    if args.resume and not args.smoke_test:
+        latest_name = f"{prefix}-latest.pt"
+        local_latest = out_dir / latest_name
+        if not local_latest.exists() and hf_token:
+            try:
+                dl_p = hf_hub_download(
+                    repo_id=args.hf_repo,
+                    filename=latest_name,
+                    token=hf_token,
+                    local_dir=str(out_dir),
+                )
+                local_latest = Path(dl_p)
+            except Exception as exc:
+                print(f"[resume] No remote {latest_name} found ({exc}); starting fresh.")
+        if local_latest.exists():
+            ckpt = torch.load(local_latest, map_location=device)
+            model.load_state_dict(ckpt["model_state_dict"])
+            if "optimizer_state_dict" in ckpt:
+                opt.load_state_dict(ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in ckpt:
+                scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+            best_val = float(ckpt.get("best_val", float("inf")))
+            start_epoch = int(ckpt.get("epoch", 0)) + 1
+            print(f"[resume] Loaded {local_latest} -> resuming from epoch {start_epoch}/{epochs} (best_val={best_val:.5f})")
+
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         total_loss = 0.0
         for bone_in, q_pts, q_sdf, clade_id, trait_id in train_loader:
@@ -368,10 +399,34 @@ def main() -> None:
                     pred = model(bone_in, q_pts)
                 val_loss += float(clamped_sdf_loss(pred, q_sdf).item())
         val_loss /= max(1, len(val_loader))
-        if val_loss < best_val:
+        improved = val_loss < best_val
+        if improved:
             best_val = val_loss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        print(f"Epoch {epoch:03d} | train={total_loss/max(1,len(train_loader)):.5f} | val={val_loss:.5f}")
+        print(f"Epoch {epoch:03d} | train={total_loss/max(1,len(train_loader)):.5f} | val={val_loss:.5f} | best={best_val:.5f}")
+
+        if not args.smoke_test and args.save_every > 0 and (epoch % args.save_every == 0 or epoch == epochs):
+            latest_path = out_dir / f"{prefix}-latest.pt"
+            torch.save(
+                {
+                    "epoch": epoch,
+                    "best_val": best_val,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict": opt.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
+                },
+                latest_path,
+            )
+            if best_state is not None:
+                best_path = out_dir / f"{prefix}-best.pt"
+                torch.save({"epoch": epoch, "best_val": best_val, "model_state_dict": best_state}, best_path)
+            if hf_api is not None:
+                hf_api.create_repo(repo_id=args.hf_repo, private=True, exist_ok=True)
+                hf_api.upload_file(path_or_fileobj=str(latest_path), path_in_repo=latest_path.name, repo_id=args.hf_repo)
+                if best_state is not None:
+                    hf_api.upload_file(path_or_fileobj=str(best_path), path_in_repo=best_path.name, repo_id=args.hf_repo)
+                print(f"[ckpt] Pushed epoch {epoch} checkpoints to hf://{args.hf_repo}")
+
         if max_steps and step >= max_steps:
             break
 
@@ -379,10 +434,9 @@ def main() -> None:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
 
     train_time_s = time.time() - t_start
-    prefix = "osteowrap-transformer" if args.arch == "transformer" else "osteowrap"
     ckpt_name = f"{prefix}-smoke.pt" if args.smoke_test else f"{prefix}-mvp.pt"
     ckpt_path = out_dir / ckpt_name
-    torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
+    torch.save({"model_state_dict": model.state_dict(), "best_val": best_val}, ckpt_path)
     print(f"Saved checkpoint to {ckpt_path} (best_val={best_val:.5f}, train_time_s={train_time_s:.1f}s)")
 
     # Evaluate Val Chamfer Distance (model vs. constant-dilation baseline)

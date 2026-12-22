@@ -61,9 +61,9 @@ def sample_specimen_npz(
     from scipy.spatial import cKDTree
 
     sdf_mesh = skin_mesh
-    if len(skin_mesh.faces) > 4000:
+    if len(skin_mesh.faces) > 20000:
         import fast_simplification
-        ratio = 1.0 - (4000.0 / len(skin_mesh.faces))
+        ratio = 1.0 - (20000.0 / len(skin_mesh.faces))
         sv, sf = fast_simplification.simplify(
             skin_mesh.vertices,
             skin_mesh.faces,
