@@ -3,6 +3,7 @@ project:
   drive_root_id: "10BlvBVUT3oVajbbe1OKkLBRR4UzpXTBX"
   drive_folders:
     data: "1Bje1c3hTebhg18y6hLjihgrPbYtkEPu1"
+    raw_cts: "16MPzZRca633O54WqFliVIEyoFvZr5uNd"
     qc: "1kiNsvonfw3Jgpe8h18zkCtXKzlGec9PB"
     checkpoints: "1pdHwZRph_htpGyr0P9Gt1kf2zagori_h"
     outputs: "1ZRwr4zq4kp6Qc5mnwNDbp2o-CwtQKI7i"
