@@ -228,8 +228,7 @@ def _drop_ct_bed(mask: np.ndarray, norm: np.ndarray, skin_thresh: float) -> np.n
     best = int(bone_counts.argmax())
     if bone_counts[best] == 0:
         return cleaned
-    keep_ids = np.where(bone_counts >= max(1, int(bone_counts[best] * 0.1)))[0]
-    kept = np.isin(lbl, keep_ids)
+    kept = lbl == best
     return ndimage.binary_dilation(kept, iterations=2) & cleaned
 
 
@@ -257,6 +256,7 @@ def extract_pair(
         cand = _drop_ct_bed(cand, norm, skin_thresh)
         cand = ndimage.binary_closing(cand, iterations=2)
         cand = ndimage.binary_fill_holes(cand)
+        cand = _largest_components(cand, min_rel_size=0.5, max_keep=1)
         if not _is_jar_artifact(cand):
             skin_mask = cand
             break
