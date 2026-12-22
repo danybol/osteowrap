@@ -22,8 +22,12 @@ ARCHOSAUR_QUERIES = [
     ("Anas", "Aves"),
     ("Columba", "Aves"),
     ("Struthio", "Aves"),
-    ("Coturnix", "Aves"),
     ("Aves", "Aves"),
+    ("Anolis", "Squamata"),
+    ("Sceloporus", "Squamata"),
+    ("Iguana", "Squamata"),
+    ("Ambystoma", "Amphibia"),
+    ("Xenopus", "Amphibia"),
 ]
 
 DINO_QUERIES = [
@@ -40,22 +44,28 @@ ARCHOSAUR_TAXA_KEYWORDS = {
     "gallus", "anas", "anser", "columba", "struthio", "coturnix", "meleagris",
     "podiceps", "podilymbus", "dendragapus", "alectoris", "uria", "seiurus",
     "aves", "bird", "duck", "chicken", "pigeon", "ostrich", "quail", "crocodile",
+    "anolis", "sceloporus", "iguana", "ambystoma", "xenopus", "squamata", "lizard", "salamander",
+}
+
+EXCLUDE_TITLE_KEYWORDS = {
+    "humerus", "femur", "tibia", "fibula", "ulna", "radius", "rib", "tooth", "teeth",
+    "sesamoid", "fragment", "posterior part", "skeleton", "dry", "mri",
 }
 
 
 def _score_ct_item(item: Any) -> int:
     title = str(getattr(item, "title", "") or "").lower()
     score = 0
-    if "full body" in title or "whole body" in title:
-        score += 10
+    if "full body" in title or "whole body" in title or "entire individual" in title:
+        score += 12
     if "wet specimen" in title or "alcohol" in title or "ethanol" in title:
-        score += 5
+        score += 6
     if "head" in title or "skull" in title:
         score += 3
     if "stained" in title or "dice" in title:
         score += 2
-    if "skeleton" in title or "dry" in title or "fragment" in title or "sesamoid" in title:
-        score -= 6
+    if any(bad in title for bad in EXCLUDE_TITLE_KEYWORDS):
+        score -= 20
     return score
 
 
@@ -98,6 +108,8 @@ def fetch_archosaur_cts(
                 title = str(getattr(item, "title", ""))
                 blob = f"{taxon} {title}".lower()
                 if not any(kw in blob for kw in ARCHOSAUR_TAXA_KEYWORDS):
+                    continue
+                if any(bad in title.lower() for bad in EXCLUDE_TITLE_KEYWORDS):
                     continue
                 if sz <= 0 or sz > max_bytes:
                     continue
