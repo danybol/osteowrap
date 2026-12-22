@@ -14,6 +14,8 @@ import torch
 import trimesh
 
 from src.data.traits import TRAIT_KEYS, encode_traits
+from src.model.cvae_sdf import CVAEEikonalSDF
+from src.model.hybrid_sdf import HybridHullEikonalSDF
 from src.model.network import OsteoWrapNet
 from src.model.transformer import CLADE_TO_ID, CrossAttentionSDFTransformer
 
@@ -52,7 +54,7 @@ def infer_mesh(
     ckpt_path: Path,
     out_ply: Path,
     out_png: Path,
-    grid_res: int = 64,
+    grid_res: int = 144,
     arch: str = "transformer",
     clade: str = "unknown",
     traits: dict[str, str] | None = None,
@@ -72,9 +74,14 @@ def infer_mesh(
     clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
     trait_ids = torch.tensor([encode_traits(traits)], dtype=torch.long, device=device)
 
-    model: torch.nn.Module = (
-        CrossAttentionSDFTransformer().to(device) if arch == "transformer" else OsteoWrapNet().to(device)
-    )
+    if arch == "transformer":
+        model: torch.nn.Module = CrossAttentionSDFTransformer().to(device)
+    elif arch == "cvae_sdf":
+        model = CVAEEikonalSDF().to(device)
+    elif arch == "hybrid_sdf":
+        model = HybridHullEikonalSDF().to(device)
+    else:
+        model = OsteoWrapNet().to(device)
     state = torch.load(ckpt_path, map_location=device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
@@ -85,9 +92,13 @@ def infer_mesh(
 
     preds = []
     with torch.no_grad():
+        if arch in ("cvae_sdf", "hybrid_sdf"):
+            ctx = model.encode_context(bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False)
         for i in range(0, len(pts), 4096):
             chunk = torch.from_numpy(pts[i : i + 4096]).unsqueeze(0).to(device)
-            if arch == "transformer":
+            if arch in ("cvae_sdf", "hybrid_sdf"):
+                preds.append(model.decode_queries(ctx, chunk).squeeze(0).cpu().numpy())
+            elif arch == "transformer":
                 preds.append(model(bone_in, chunk, clade_ids=clade_id, trait_ids=trait_ids).squeeze(0).cpu().numpy())
             else:
                 preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
@@ -115,7 +126,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mesh", required=True)
     parser.add_argument("--ckpt", required=True)
-    parser.add_argument("--arch", choices=["pointnet", "transformer"], default="transformer")
+    parser.add_argument("--arch", choices=["pointnet", "transformer", "cvae_sdf", "hybrid_sdf"], default="hybrid_sdf")
     parser.add_argument("--clade", default="unknown", help="Clade prior: unknown, aves, crocodylia, squamata, amphibia")
     parser.add_argument("--habitat", default="unknown")
     parser.add_argument("--climate", default="unknown")
@@ -125,7 +136,7 @@ def main() -> None:
     parser.add_argument("--traits-preset", choices=["none", "triceratops"], default="none")
     parser.add_argument("--out-ply", default="outputs/dino_envelope.ply")
     parser.add_argument("--out-png", default="outputs/dino_side_by_side.png")
-    parser.add_argument("--grid-res", type=int, default=64)
+    parser.add_argument("--grid-res", type=int, default=144)
     args = parser.parse_args()
     traits = {k: "unknown" for k in TRAIT_KEYS}
     if args.traits_preset == "triceratops":

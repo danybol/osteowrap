@@ -10,10 +10,14 @@ def clamped_sdf_loss(
     pred_sdf: torch.Tensor,
     target_sdf: torch.Tensor,
     clamp_val: float = 0.2,
+    under_weight: float = 1.0,
 ) -> torch.Tensor:
-    """Surface-weighted Smooth L1 loss (avoids zero-grad dead zones and false far-field targets)."""
+    """Surface-weighted Smooth L1 loss with optional asymmetric penalty for under-predicting inside GT flesh."""
     per_pt = F.smooth_l1_loss(pred_sdf, target_sdf, beta=0.05, reduction="none")
     weights = torch.where(target_sdf.abs() <= clamp_val, 1.0, 0.2)
+    if under_weight != 1.0:
+        under_mask = (target_sdf < 0.0) & (pred_sdf > target_sdf)
+        weights = torch.where(under_mask, weights * under_weight, weights)
     return (per_pt * weights).mean()
 
 
@@ -30,3 +34,33 @@ def chamfer_distance(pts_a: torch.Tensor, pts_b: torch.Tensor) -> torch.Tensor:
     d_ab = dists.min(dim=2).values.mean(dim=1)
     d_ba = dists.min(dim=1).values.mean(dim=1)
     return (d_ab + d_ba).mean()
+
+
+def eikonal_loss(pred_sdf: torch.Tensor, query_pts: torch.Tensor) -> torch.Tensor:
+    """Eikonal regularization: E[(||∇_x f(x)||_2 - 1)^2] with respect to query_pts."""
+    grads = torch.autograd.grad(
+        outputs=pred_sdf.sum(),
+        inputs=query_pts,
+        create_graph=True,
+        retain_graph=True,
+        only_inputs=True,
+    )[0]
+    grad_norm = torch.sqrt((grads**2).sum(dim=-1) + 1e-8)
+    return ((grad_norm - 1.0) ** 2).mean()
+
+
+def kl_divergence_gaussians(
+    post_mu: torch.Tensor,
+    post_logvar: torch.Tensor,
+    prior_mu: torch.Tensor,
+    prior_logvar: torch.Tensor,
+    free_bits: float = 0.05,
+) -> torch.Tensor:
+    """KL(q(z|x,y) || p(z|x)) with per-dimension free-bits floor to prevent posterior collapse."""
+    post_lv = post_logvar.clamp(-8.0, 4.0)
+    prior_lv = prior_logvar.clamp(-8.0, 4.0)
+    kl_per_dim = 0.5 * (
+        prior_lv - post_lv + (torch.exp(post_lv) + (post_mu - prior_mu) ** 2) / torch.exp(prior_lv) - 1.0
+    )
+    return torch.clamp(kl_per_dim, min=free_bits).sum(dim=-1).mean()
+
