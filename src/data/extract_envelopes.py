@@ -22,8 +22,29 @@ import trimesh
 import yaml
 
 
+import zipfile
+
+
+def _unpack_nested_zips(specimen_dir: Path) -> None:
+    nested_zips = sorted(specimen_dir.glob("**/*.zip"))
+    if not nested_zips:
+        return
+    vol_dir = specimen_dir / "volume"
+    if vol_dir.exists() and any(vol_dir.iterdir()):
+        return
+    vol_dir.mkdir(parents=True, exist_ok=True)
+    for zp in nested_zips:
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                zf.extractall(vol_dir)
+        except Exception as exc:
+            print(f"[warn] Failed to extract nested zip {zp}: {exc}")
+
+
 def load_ct_volume(specimen_dir: Path) -> tuple[np.ndarray, tuple[float, float, float]]:
     """Load a 3D CT volume (.tif/.tiff stack, .dcm series, or .nii/.nii.gz) and voxel spacing."""
+    _unpack_nested_zips(specimen_dir)
+
     nii_files = sorted(list(specimen_dir.glob("**/*.nii")) + list(specimen_dir.glob("**/*.nii.gz")))
     if nii_files:
         img = nib.load(str(nii_files[0]))
@@ -48,18 +69,38 @@ def load_ct_volume(specimen_dir: Path) -> tuple[np.ndarray, tuple[float, float, 
             vol = vol[..., 0]
         return vol, (1.0, 1.0, 1.0)
 
-    dcm_files = sorted([p for p in specimen_dir.glob("**/*.dcm") if "__MACOSX" not in p.parts])
+    dcm_files = sorted(
+        [
+            p
+            for p in list(specimen_dir.glob("**/*.dcm")) + list(specimen_dir.glob("**/*.DCM"))
+            if "__MACOSX" not in p.parts
+        ]
+    )
+    if not dcm_files and (specimen_dir / "volume").exists():
+        # Check for extensionless DICOM files inside volume/
+        candidates = [
+            p
+            for p in (specimen_dir / "volume").rglob("*")
+            if p.is_file() and "__MACOSX" not in p.parts and not p.suffix
+        ]
+        if candidates:
+            dcm_files = sorted(candidates)
+
     if dcm_files:
         datasets = []
         for p in dcm_files:
-            ds = pydicom.dcmread(str(p))
-            if hasattr(ds, "pixel_array"):
-                datasets.append(ds)
-        datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", 0)))
-        vol = np.stack([d.pixel_array.astype(np.float32) for d in datasets], axis=0)
-        px = getattr(datasets[0], "PixelSpacing", [1.0, 1.0])
-        st = float(getattr(datasets[0], "SliceThickness", 1.0))
-        return vol, (st, float(px[0]), float(px[1]))
+            try:
+                ds = pydicom.dcmread(str(p), force=True)
+                if hasattr(ds, "pixel_array"):
+                    datasets.append(ds)
+            except Exception:
+                continue
+        if datasets:
+            datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", 0)))
+            vol = np.stack([d.pixel_array.astype(np.float32) for d in datasets], axis=0)
+            px = getattr(datasets[0], "PixelSpacing", [1.0, 1.0])
+            st = float(getattr(datasets[0], "SliceThickness", 1.0))
+            return vol, (st, float(px[0]), float(px[1]))
 
     raise FileNotFoundError(f"No supported CT volume (.tif/.dcm/.nii) found in {specimen_dir}")
 

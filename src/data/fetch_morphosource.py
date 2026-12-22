@@ -35,6 +35,14 @@ DINO_QUERIES = [
 ]
 
 
+ARCHOSAUR_TAXA_KEYWORDS = {
+    "alligator", "crocodyl", "caiman", "gavialis", "osteolaemus", "tomistoma",
+    "gallus", "anas", "anser", "columba", "struthio", "coturnix", "meleagris",
+    "podiceps", "podilymbus", "dendragapus", "alectoris", "uria", "seiurus",
+    "aves", "bird", "duck", "chicken", "pigeon", "ostrich", "quail", "crocodile",
+}
+
+
 def _score_ct_item(item: Any) -> int:
     title = str(getattr(item, "title", "") or "").lower()
     score = 0
@@ -46,8 +54,8 @@ def _score_ct_item(item: Any) -> int:
         score += 3
     if "stained" in title or "dice" in title:
         score += 2
-    if "skeleton" in title or "dry" in title:
-        score -= 4
+    if "skeleton" in title or "dry" in title or "fragment" in title or "sesamoid" in title:
+        score -= 6
     return score
 
 
@@ -60,6 +68,7 @@ def fetch_archosaur_cts(
     raw_dir: Path,
     skipped_log: Path,
     target_count: int = 25,
+    max_bytes: int = 600 * 1024 * 1024,
     api_key: str | None = None,
 ) -> list[dict[str, Any]]:
     api_key = api_key or os.environ.get("MORPHOSOURCE_API_KEY")
@@ -83,21 +92,32 @@ def fetch_archosaur_cts(
             )
             for item in res.items:
                 mid = str(item.id)
+                data = getattr(item, "data", {}) or {}
+                sz = int((data.get("file_size_all") or [0])[0] or 0)
+                taxon = str((data.get("physical_object_taxonomy_name") or [""])[0] or "")
+                title = str(getattr(item, "title", ""))
+                blob = f"{taxon} {title}".lower()
+                if not any(kw in blob for kw in ARCHOSAUR_TAXA_KEYWORDS):
+                    continue
+                if sz <= 0 or sz > max_bytes:
+                    continue
                 if mid not in candidates:
                     candidates[mid] = {
                         "id": mid,
-                        "title": str(getattr(item, "title", "")),
+                        "title": title,
+                        "taxon": taxon,
                         "query": query,
                         "clade": clade,
+                        "file_size_bytes": sz,
                         "score": _score_ct_item(item),
                     }
         except Exception as exc:
             print(f"[warn] Search failed for {query}: {exc}")
 
     sorted_candidates = sorted(
-        candidates.values(), key=lambda x: x["score"], reverse=True
+        candidates.values(), key=lambda x: (-x["score"], x["file_size_bytes"])
     )
-    print(f"Found {len(sorted_candidates)} unique open-access archosaur CT candidates.")
+    print(f"Found {len(sorted_candidates)} open-access archosaur CT candidates <= {max_bytes // (1024*1024)} MB.")
 
     downloaded: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []

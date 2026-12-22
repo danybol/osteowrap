@@ -57,11 +57,31 @@ def sample_specimen_npz(
     query_pts = np.concatenate([q_skin, q_uni, q_bone], axis=0).astype(np.float32)
     rng.shuffle(query_pts)
 
-    # trimesh.proximity.signed_distance returns positive inside, negative outside;
-    # spec defines negative = inside flesh, positive = outside.
-    sd_trimesh = trimesh.proximity.signed_distance(skin_mesh, query_pts)
-    query_sdf = (-sd_trimesh).astype(np.float32)
-    query_occ = (query_sdf < 0.0).astype(np.float32)
+    # Fast, memory-safe SDF: cKDTree distance to dense skin surface + contains() sign
+    from scipy.spatial import cKDTree
+
+    surf_pts, _ = trimesh.sample.sample_surface(skin_mesh, 40000)
+    tree = cKDTree(surf_pts)
+    dists, _ = tree.query(query_pts, k=1)
+
+    sdf_mesh = skin_mesh
+    if len(skin_mesh.faces) > 4000:
+        import fast_simplification
+        ratio = 1.0 - (4000.0 / len(skin_mesh.faces))
+        sv, sf = fast_simplification.simplify(
+            skin_mesh.vertices,
+            skin_mesh.faces,
+            target_reduction=float(np.clip(ratio, 0.05, 0.98)),
+        )
+        sdf_mesh = trimesh.Trimesh(vertices=sv, faces=sf, process=True)
+
+    inside = np.concatenate(
+        [sdf_mesh.contains(query_pts[i : i + 2048]) for i in range(0, len(query_pts), 2048)],
+        axis=0,
+    )
+    # Spec: negative = inside flesh, positive = outside
+    query_sdf = np.where(inside, -dists, dists).astype(np.float32)
+    query_occ = inside.astype(np.float32)
 
     return {
         "bone_points": b_pts.astype(np.float32),
@@ -99,6 +119,11 @@ def main() -> None:
     manifest: dict[str, list[str]] = {"train": [], "val": []}
     for idx, spec_dir in enumerate(specimens):
         split = "val" if idx in val_indices else "train"
+        out_npz = dataset_dir / split / f"{spec_dir.name}.npz"
+        if out_npz.exists():
+            manifest[split].append(spec_dir.name)
+            print(f"[{split}] {spec_dir.name} (cached)")
+            continue
         bone_mesh = trimesh.load(spec_dir / "bone.ply", force="mesh")
         skin_mesh = trimesh.load(spec_dir / "skin.ply", force="mesh")
         b_norm, s_norm, _, _ = normalize_pair(bone_mesh, skin_mesh)
@@ -109,7 +134,6 @@ def main() -> None:
             n_query=dcfg["query_points"],
             rng=rng,
         )
-        out_npz = dataset_dir / split / f"{spec_dir.name}.npz"
         np.savez_compressed(out_npz, **arrays)
         manifest[split].append(spec_dir.name)
         print(f"[{split}] {spec_dir.name} -> {out_npz}")

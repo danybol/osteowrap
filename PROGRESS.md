@@ -9,10 +9,10 @@
 
 ## Phase Status
 
-| Phase | Status | Gate / Notes |
-| :--- | :--- | :--- |
-| Phase 1: Data & QC | IN_PROGRESS | Scaffolding `fetch_morphosource.py`, `extract_envelopes.py`, `build_dataset.py` |
-| Phase 2: Local Overfit Test | PENDING | Waiting on Phase 1 |
-| Phase 3: HF Jobs Smoke Test | PENDING | Waiting on Phase 2 |
-| Phase 4: MVP Training Run | PENDING | Waiting on Phase 3 |
-| Phase 5: Dinosaur Inference | PENDING | Waiting on Phase 4 |
+| Task ID | Phase | Status | Gate / Notes |
+| :--- | :--- | :--- | :--- |
+| `OST-001` | Phase 1: Data & QC | **DONE** | 11 paired `bone.ply`/`skin.ply` archosaur specimens extracted (9 train, 2 val `.npz`); 11 QC PNGs uploaded to Drive `qc/`; skipped items logged to `data/skipped.json`. |
+| `OST-002` | Phase 2: Local Overfit Test | **DONE** | `pytest -v` passed (2/2): shape/normalization tests + single-specimen overfit + marching cubes reconstruction (<20M params). |
+| `OST-003` | Phase 3: HF Jobs Smoke Test | **IN_PROGRESS** | Preparing dataset upload to HF Hub & `hf jobs uv run --flavor a10g-small --timeout 30m --smoke-test`. |
+| `OST-004` | Phase 4: MVP Training Run | PENDING | Waiting on `OST-003`. |
+| `OST-005` | Phase 5: Dinosaur Inference | PENDING | Waiting on `OST-004` (2 Tyrannosaurus meshes already fetched). |
