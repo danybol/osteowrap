@@ -14,6 +14,7 @@ import torch
 import trimesh
 
 from src.model.network import OsteoWrapNet
+from src.model.transformer import CrossAttentionSDFTransformer
 
 
 def render_side_by_side(
@@ -51,6 +52,7 @@ def infer_mesh(
     out_ply: Path,
     out_png: Path,
     grid_res: int = 64,
+    arch: str = "transformer",
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bone_mesh = trimesh.load(mesh_path, force="mesh")
@@ -63,7 +65,9 @@ def infer_mesh(
     b_nrm = b_norm.face_normals[b_fidx]
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
 
-    model = OsteoWrapNet().to(device)
+    model: torch.nn.Module = (
+        CrossAttentionSDFTransformer().to(device) if arch == "transformer" else OsteoWrapNet().to(device)
+    )
     state = torch.load(ckpt_path, map_location=device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
@@ -74,8 +78,8 @@ def infer_mesh(
 
     preds = []
     with torch.no_grad():
-        for i in range(0, len(pts), 32768):
-            chunk = torch.from_numpy(pts[i : i + 32768]).unsqueeze(0).to(device)
+        for i in range(0, len(pts), 4096):
+            chunk = torch.from_numpy(pts[i : i + 4096]).unsqueeze(0).to(device)
             preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
 
@@ -95,11 +99,12 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mesh", required=True)
     parser.add_argument("--ckpt", required=True)
+    parser.add_argument("--arch", choices=["pointnet", "transformer"], default="transformer")
     parser.add_argument("--out-ply", default="outputs/dino_envelope.ply")
     parser.add_argument("--out-png", default="outputs/dino_side_by_side.png")
     parser.add_argument("--grid-res", type=int, default=64)
     args = parser.parse_args()
-    infer_mesh(Path(args.mesh), Path(args.ckpt), Path(args.out_ply), Path(args.out_png), args.grid_res)
+    infer_mesh(Path(args.mesh), Path(args.ckpt), Path(args.out_ply), Path(args.out_png), args.grid_res, args.arch)
 
 
 if __name__ == "__main__":

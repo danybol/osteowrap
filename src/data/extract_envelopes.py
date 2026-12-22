@@ -41,7 +41,10 @@ def _unpack_nested_zips(specimen_dir: Path) -> None:
             print(f"[warn] Failed to extract nested zip {zp}: {exc}")
 
 
-def load_ct_volume(specimen_dir: Path) -> tuple[np.ndarray, tuple[float, float, float]]:
+def load_ct_volume(
+    specimen_dir: Path,
+    max_slices: int = 256,
+) -> tuple[np.ndarray, tuple[float, float, float]]:
     """Load a 3D CT volume (.tif/.tiff stack, .dcm series, or .nii/.nii.gz) and voxel spacing."""
     _unpack_nested_zips(specimen_dir)
 
@@ -62,12 +65,15 @@ def load_ct_volume(specimen_dir: Path) -> tuple[np.ndarray, tuple[float, float, 
     if tif_files:
         if len(tif_files) == 1:
             vol = tifffile.imread(str(tif_files[0])).astype(np.float32)
+            z_stride = 1
         else:
+            z_stride = max(1, int(np.ceil(len(tif_files) / float(max_slices))))
+            tif_files = tif_files[::z_stride]
             slices = [tifffile.imread(str(p)).astype(np.float32) for p in tif_files]
             vol = np.stack(slices, axis=0)
         if vol.ndim == 4:
             vol = vol[..., 0]
-        return vol, (1.0, 1.0, 1.0)
+        return vol, (float(z_stride), 1.0, 1.0)
 
     dcm_files = sorted(
         [
@@ -87,6 +93,8 @@ def load_ct_volume(specimen_dir: Path) -> tuple[np.ndarray, tuple[float, float, 
             dcm_files = sorted(candidates)
 
     if dcm_files:
+        z_stride = max(1, int(np.ceil(len(dcm_files) / float(max_slices))))
+        dcm_files = dcm_files[::z_stride]
         datasets = []
         for p in dcm_files:
             try:
@@ -99,7 +107,7 @@ def load_ct_volume(specimen_dir: Path) -> tuple[np.ndarray, tuple[float, float, 
             datasets.sort(key=lambda d: float(getattr(d, "InstanceNumber", 0)))
             vol = np.stack([d.pixel_array.astype(np.float32) for d in datasets], axis=0)
             px = getattr(datasets[0], "PixelSpacing", [1.0, 1.0])
-            st = float(getattr(datasets[0], "SliceThickness", 1.0))
+            st = float(getattr(datasets[0], "SliceThickness", 1.0)) * z_stride
             return vol, (st, float(px[0]), float(px[1]))
 
     raise FileNotFoundError(f"No supported CT volume (.tif/.dcm/.nii) found in {specimen_dir}")
@@ -113,9 +121,9 @@ def downsample_volume(
     cur_max = max(vol.shape)
     if cur_max <= max_dim:
         return vol, spacing
-    scale = max_dim / float(cur_max)
-    vol_ds = ndimage.zoom(vol, zoom=scale, order=1)
-    new_spacing = tuple(s / scale for s in spacing)
+    stride = max(1, int(np.ceil(cur_max / float(max_dim))))
+    vol_ds = vol[::stride, ::stride, ::stride]
+    new_spacing = tuple(s * stride for s in spacing)
     return vol_ds, new_spacing  # type: ignore[return-value]
 
 
