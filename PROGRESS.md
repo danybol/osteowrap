@@ -14,6 +14,6 @@
 | Task ID | Phase | Status | Gate / Notes |
 | :--- | :--- | :--- | :--- |
 | `OST-001`..`OST-008` | Phases 1–8 | **DONE** | MVP pipeline, visualization, bounded Cross-Attention Transformer (`Val Chamfer 0.15818` on 15/4). |
-| `OST-009` | Phase 9: Clean CT & Jar Filter | **DONE** | Rejected 5 CT jar/container artifacts; built clean **31 train / 8 val** dataset. |
-| `OST-010` | Phase 10: Clean Tetrapod Training | **DONE** | HF Job `6b2a8996b24e6835cb5f9c89` (`222.1s`): **Val Chamfer `0.08462`** vs `0.19935` baseline (-57.6%). `--val-compare` sanity check uploaded to Drive `outputs/`. |
-| `OST-011` | Phase 11: Broad Tetrapod Expansion | **IN_PROGRESS** | Expanding MorphoSource pool to 65 specimens (*Squamata*, *Amphibia*, *Testudines*, *Mammalia*) with strict *Aves*/*Crocodylia* val holdout. |
+| `OST-009` | Phase 9: Clean CT & Jar Filter | **DONE** | Rejected 5 CT jar/container artifacts; built clean 31/8 dataset. |
+| `OST-010` | Phase 10: Clean Tetrapod Training | **DONE** | HF Job `6b2a8996b24e6835cb5f9c89`: **Val Chamfer `0.08462`** vs `0.19935` baseline (-57.6%) + `--val-compare` sanity check. |
+| `OST-011` | Phase 11: Broad Tetrapod Expansion | **DONE** | Expanded to **58 clean specimens** (**43 train** *Squamata*/*Amphibia*/*Mammalia*, **15 val** *Aves*/*Crocodylia* holdout) + 58 QC PNGs synced to Drive & HF Hub. |
