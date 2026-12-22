@@ -127,7 +127,8 @@ class OsteoWrapNet(nn.Module):
         h = self.fc_in(torch.cat([pos_feat, min_bone_dist, interp_local, global_exp], dim=-1))
         for blk in self.blocks:
             h = h + blk(h)
-        return self.fc_out(h).squeeze(-1)
+        thickness = F.softplus(self.fc_out(h).squeeze(-1))
+        return min_bone_dist.squeeze(-1) - thickness
 
 
 class SpecimenDataset(Dataset):
@@ -208,6 +209,9 @@ def main() -> None:
     max_steps = 20 if args.smoke_test else None
     step = 0
     epochs = 20 if args.smoke_test else args.epochs
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+    best_val = float("inf")
+    best_state = None
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -224,6 +228,7 @@ def main() -> None:
             if max_steps and step >= max_steps:
                 break
 
+        scheduler.step()
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
@@ -234,14 +239,20 @@ def main() -> None:
                     F.smooth_l1_loss(pred, torch.clamp(q_sdf, -0.2, 0.2), beta=0.05).item()
                 )
         val_loss /= max(1, len(val_loader))
+        if val_loss < best_val:
+            best_val = val_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         print(f"Epoch {epoch:03d} | train={total_loss/max(1,len(train_loader)):.5f} | val={val_loss:.5f}")
         if max_steps and step >= max_steps:
             break
 
+    if best_state is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
     ckpt_name = "osteowrap-smoke.pt" if args.smoke_test else "osteowrap-mvp.pt"
     ckpt_path = out_dir / ckpt_name
     torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
-    print(f"Saved checkpoint to {ckpt_path}")
+    print(f"Saved checkpoint to {ckpt_path} (best_val={best_val:.5f})")
 
     # Evaluate Val Chamfer Distance (model vs. constant-dilation baseline)
     model.eval()

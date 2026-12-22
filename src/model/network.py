@@ -129,7 +129,8 @@ class OsteoWrapNet(nn.Module):
         h = self.fc_in(x)
         for blk in self.blocks:
             h = h + blk(h)
-        return self.fc_out(h).squeeze(-1)  # (B, Q)
+        thickness = F.softplus(self.fc_out(h).squeeze(-1))
+        return min_bone_dist.squeeze(-1) - thickness  # (B, Q)
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
