@@ -10,6 +10,7 @@ import trimesh
 from src.data.build_dataset import normalize_pair, sample_specimen_npz
 from src.model.losses import chamfer_distance, clamped_sdf_loss
 from src.model.network import OsteoWrapNet
+from src.model.transformer import CrossAttentionSDFTransformer
 
 
 def test_normalize_and_sample_shapes() -> None:
@@ -82,3 +83,13 @@ def test_model_param_budget_and_overfit_marching_cubes() -> None:
         torch.from_numpy(s_norm.sample(256).astype(np.float32)).unsqueeze(0),
     )
     assert float(cd.item()) > 0.0
+
+
+def test_transformer_param_budget_and_forward() -> None:
+    model = CrossAttentionSDFTransformer()
+    n_params = model.count_parameters()
+    assert 5_000_000 <= n_params <= 15_000_000
+    bone_in = torch.randn(1, 512, 6)
+    q_pts = torch.randn(1, 256, 3)
+    out = model(bone_in, q_pts)
+    assert out.shape == (1, 256)

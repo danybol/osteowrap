@@ -17,6 +17,7 @@ import argparse
 import os
 from pathlib import Path
 import random
+import time
 
 from huggingface_hub import HfApi, snapshot_download
 import numpy as np
@@ -131,6 +132,72 @@ class OsteoWrapNet(nn.Module):
         return min_bone_dist.squeeze(-1) - thickness
 
 
+class CrossAttentionBlock(nn.Module):
+    def __init__(self, d_model: int = 384, nhead: int = 8, dim_feedforward: int = 1536) -> None:
+        super().__init__()
+        self.norm_q = nn.LayerNorm(d_model)
+        self.norm_kv = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, nhead, batch_first=True)
+        self.norm_ff = nn.LayerNorm(d_model)
+        self.ff = nn.Sequential(
+            nn.Linear(d_model, dim_feedforward),
+            nn.GELU(),
+            nn.Linear(dim_feedforward, d_model),
+        )
+
+    def forward(self, q: torch.Tensor, kv: torch.Tensor) -> torch.Tensor:
+        attn_out, _ = self.attn(self.norm_q(q), self.norm_kv(kv), self.norm_kv(kv), need_weights=False)
+        q = q + attn_out
+        return q + self.ff(self.norm_ff(q))
+
+
+class CrossAttentionSDFTransformer(nn.Module):
+    def __init__(
+        self,
+        d_model: int = 384,
+        nhead: int = 8,
+        num_encoder_layers: int = 4,
+        num_decoder_layers: int = 2,
+        dim_feedforward: int = 1536,
+        num_tokens: int = 512,
+        num_freqs: int = 4,
+    ) -> None:
+        super().__init__()
+        self.num_tokens = num_tokens
+        self.num_freqs = num_freqs
+        pos_dim = 3 + 3 * 2 * num_freqs
+        self.bone_embed = nn.Sequential(nn.Linear(pos_dim + 3, d_model), nn.LayerNorm(d_model), nn.GELU())
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward,
+            activation="gelu", batch_first=True, norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_encoder_layers)
+        self.query_embed = nn.Sequential(nn.Linear(pos_dim + 1, d_model), nn.LayerNorm(d_model), nn.GELU())
+        self.decoder_blocks = nn.ModuleList(
+            [CrossAttentionBlock(d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward) for _ in range(num_decoder_layers)]
+        )
+        self.head = nn.Sequential(nn.LayerNorm(d_model), nn.GELU(), nn.Linear(d_model, 1))
+
+    def _encode_pos(self, xyz: torch.Tensor) -> torch.Tensor:
+        feats = [xyz]
+        for i in range(self.num_freqs):
+            freq = (2.0**i) * torch.pi * xyz
+            feats.extend([torch.sin(freq), torch.cos(freq)])
+        return torch.cat(feats, dim=-1)
+
+    def forward(self, bone_xyz_norm: torch.Tensor, query_xyz: torch.Tensor) -> torch.Tensor:
+        b, n, _ = bone_xyz_norm.shape
+        m = min(self.num_tokens, n)
+        bone_sub = bone_xyz_norm[:, torch.linspace(0, n - 1, steps=m, device=bone_xyz_norm.device).long(), :] if m < n else bone_xyz_norm
+        b_xyz, b_nrm = bone_sub[..., :3], bone_sub[..., 3:]
+        b_tok = self.encoder(self.bone_embed(torch.cat([self._encode_pos(b_xyz), b_nrm], dim=-1)))
+        min_bone_dist = torch.cdist(query_xyz, b_xyz, p=2).min(dim=-1, keepdim=True).values
+        q_tok = self.query_embed(torch.cat([self._encode_pos(query_xyz), min_bone_dist], dim=-1))
+        for blk in self.decoder_blocks:
+            q_tok = blk(q_tok, b_tok)
+        return min_bone_dist.squeeze(-1) - F.softplus(self.head(q_tok).squeeze(-1))
+
+
 class SpecimenDataset(Dataset):
     def __init__(self, split_dir: Path, augment: bool = False, smoke_limit: int | None = None) -> None:
         self.files = sorted(split_dir.glob("*.npz"))
@@ -174,6 +241,7 @@ def main() -> None:
     parser.add_argument("--dataset-dir", default="data/dataset")
     parser.add_argument("--hf-dataset", default=None, help="HF dataset repo ID (e.g. danybol/osteowrap-dataset)")
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
+    parser.add_argument("--arch", choices=["pointnet", "transformer"], default="pointnet")
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -200,8 +268,11 @@ def main() -> None:
     baseline_val = eval_constant_dilation_baseline(val_loader, dilation=0.15)
     print(f"Naive constant-dilation baseline val_loss = {baseline_val:.5f}")
 
-    model = OsteoWrapNet().to(device)
+    model: nn.Module = CrossAttentionSDFTransformer().to(device) if args.arch == "transformer" else OsteoWrapNet().to(device)
+    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"Arch={args.arch} | Params={n_params:,}")
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    t_start = time.time()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -249,10 +320,12 @@ def main() -> None:
     if best_state is not None:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
 
-    ckpt_name = "osteowrap-smoke.pt" if args.smoke_test else "osteowrap-mvp.pt"
+    train_time_s = time.time() - t_start
+    prefix = "osteowrap-transformer" if args.arch == "transformer" else "osteowrap"
+    ckpt_name = f"{prefix}-smoke.pt" if args.smoke_test else f"{prefix}-mvp.pt"
     ckpt_path = out_dir / ckpt_name
     torch.save({"model_state_dict": model.state_dict()}, ckpt_path)
-    print(f"Saved checkpoint to {ckpt_path} (best_val={best_val:.5f})")
+    print(f"Saved checkpoint to {ckpt_path} (best_val={best_val:.5f}, train_time_s={train_time_s:.1f}s)")
 
     # Evaluate Val Chamfer Distance (model vs. constant-dilation baseline)
     model.eval()
@@ -277,8 +350,8 @@ def main() -> None:
 
             # Model SDF grid
             preds = []
-            for i in range(0, len(grid_pts), 16384):
-                c = torch.from_numpy(grid_pts[i : i + 16384]).unsqueeze(0).to(device)
+            for i in range(0, len(grid_pts), 4096):
+                c = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
                 preds.append(model(b_in_dev, c).squeeze(0).cpu().numpy())
             m_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
             if m_grid.min() < 0.0 < m_grid.max():
