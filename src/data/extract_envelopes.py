@@ -250,7 +250,7 @@ def extract_pair(
 
     skin_mask = None
     for mult in (0.45, 0.70, 0.90):
-        skin_thresh = min(0.32, max(0.04, otsu_low * mult))
+        skin_thresh = min(0.85, max(0.04, otsu_low * mult))
         cand = norm > skin_thresh
         cand = _largest_components(cand, min_rel_size=0.1, max_keep=1)
         cand = _drop_ct_bed(cand, norm, skin_thresh)
