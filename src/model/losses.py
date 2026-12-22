@@ -10,10 +10,14 @@ def clamped_sdf_loss(
     pred_sdf: torch.Tensor,
     target_sdf: torch.Tensor,
     clamp_val: float = 0.2,
+    under_weight: float = 2.0,
 ) -> torch.Tensor:
-    """Surface-weighted Smooth L1 loss (avoids zero-grad dead zones and false far-field targets)."""
+    """Surface-weighted asymmetric Smooth L1 loss (penalizes under-prediction inside GT flesh)."""
     per_pt = F.smooth_l1_loss(pred_sdf, target_sdf, beta=0.05, reduction="none")
     weights = torch.where(target_sdf.abs() <= clamp_val, 1.0, 0.2)
+    if under_weight != 1.0:
+        under_mask = (target_sdf < 0.0) & (pred_sdf > target_sdf)
+        weights = torch.where(under_mask, weights * under_weight, weights)
     return (per_pt * weights).mean()
 
 

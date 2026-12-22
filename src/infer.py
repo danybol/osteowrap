@@ -56,26 +56,33 @@ def infer_mesh(
     arch: str = "transformer",
     clade: str = "unknown",
     traits: dict[str, str] | None = None,
+    bone_points: int = 8192,
+    radius_percentile: float = 100.0,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bone_mesh = trimesh.load(mesh_path, force="mesh")
     centroid = bone_mesh.vertices.mean(axis=0)
-    radius = float(np.linalg.norm(bone_mesh.vertices - centroid, axis=1).max())
+    b_centered = bone_mesh.vertices - centroid
+    dists = np.linalg.norm(b_centered, axis=1)
+    radius = float(dists.max()) if radius_percentile >= 100.0 else float(np.percentile(dists, radius_percentile))
     if radius < 1e-6:
         raise ValueError(f"Degenerate bone mesh with zero radius: {mesh_path}")
 
     b_norm = bone_mesh.copy()
-    b_norm.vertices = (bone_mesh.vertices - centroid) / radius
-    b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 4096)
+    b_norm.vertices = b_centered / radius
+    b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, bone_points)
     b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
     clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
     trait_ids = torch.tensor([encode_traits(traits)], dtype=torch.long, device=device)
 
-    model: torch.nn.Module = (
-        CrossAttentionSDFTransformer().to(device) if arch == "transformer" else OsteoWrapNet().to(device)
-    )
     state = torch.load(ckpt_path, map_location=device)
+    if arch == "transformer":
+        q_in_dim = state["model_state_dict"]["query_embed.0.weight"].shape[1]
+        use_bridged = q_in_dim == 29
+        model: torch.nn.Module = CrossAttentionSDFTransformer(use_bridged_residual=use_bridged).to(device)
+    else:
+        model = OsteoWrapNet().to(device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
 
@@ -126,6 +133,8 @@ def main() -> None:
     parser.add_argument("--out-ply", default="outputs/dino_envelope.ply")
     parser.add_argument("--out-png", default="outputs/dino_side_by_side.png")
     parser.add_argument("--grid-res", type=int, default=64)
+    parser.add_argument("--bone-points", type=int, default=8192)
+    parser.add_argument("--radius-percentile", type=float, default=100.0)
     args = parser.parse_args()
     traits = {k: "unknown" for k in TRAIT_KEYS}
     if args.traits_preset == "triceratops":
@@ -154,6 +163,8 @@ def main() -> None:
         args.arch,
         args.clade,
         traits=traits,
+        bone_points=args.bone_points,
+        radius_percentile=args.radius_percentile,
     )
 
 
