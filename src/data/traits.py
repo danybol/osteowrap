@@ -9,6 +9,12 @@ from typing import Any
 BODY_REGIONS = ("unknown", "full_body", "head_neck", "thorax_pelvis", "forelimb", "hindlimb", "tail")
 REGION_TO_ID: dict[str, int] = {r: i for i, r in enumerate(BODY_REGIONS)}
 
+PRESERVATION_STATES = ("unknown", "fresh_live", "frozen_thawed", "fluid_preserved")
+PRESERVATION_TO_ID: dict[str, int] = {p: i for i, p in enumerate(PRESERVATION_STATES)}
+
+MATERIAL_CLASSES = ("air", "soft_tissue", "bone", "enamel_ivory")
+MATERIAL_TO_ID: dict[str, int] = {m: i for i, m in enumerate(MATERIAL_CLASSES)}
+
 TRAIT_VOCAB: dict[str, dict[str, int]] = {
     "habitat": {
         "unknown": 0, "terrestrial": 1, "aquatic": 2,

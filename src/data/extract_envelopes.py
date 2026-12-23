@@ -353,6 +353,46 @@ def extract_pair(
     return bone_mesh, skin_mesh
 
 
+def normalize_ct_intensity(
+    vol: np.ndarray,
+    skin_mask: np.ndarray | None = None,
+    bone_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, str]:
+    """Normalize raw CT intensity to [0, 1] using HU anchors or skin/bone quantiles (OST-039)."""
+    v = vol.astype(np.float32)
+    is_hu = float(np.percentile(v, 1.0)) < -300.0 and float(np.percentile(v, 99.9)) > 300.0
+    if is_hu:
+        # Piecewise linear HU anchors: air(-1000)->0.0, soft(50)->0.2, cortical_bone(1200)->0.6, enamel(3000)->1.0
+        xp = np.array([-1000.0, -200.0, 50.0, 1200.0, 3000.0], dtype=np.float32)
+        fp = np.array([0.0, 0.0, 0.2, 0.6, 1.0], dtype=np.float32)
+        out = np.interp(v, xp, fp).astype(np.float32)
+        return np.clip(out, 0.0, 1.0), "hu_calibrated"
+
+    # Uncalibrated micro-CT: anchor to p50(skin) -> 0.2, p95(bone) -> 0.6
+    bg = float(np.percentile(v, 5.0))
+    soft_ref = float(np.median(v[skin_mask])) if (skin_mask is not None and skin_mask.any()) else float(np.percentile(v, 70.0))
+    bone_ref = float(np.percentile(v[bone_mask], 95.0)) if (bone_mask is not None and bone_mask.any()) else float(np.percentile(v, 99.0))
+    soft_ref = max(soft_ref, bg + 1e-4)
+    bone_ref = max(bone_ref, soft_ref + 1e-4)
+    enamel_ref = bone_ref + (bone_ref - soft_ref)
+    xp = np.array([bg, soft_ref, bone_ref, enamel_ref], dtype=np.float32)
+    fp = np.array([0.0, 0.2, 0.6, 1.0], dtype=np.float32)
+    out = np.interp(v, xp, fp).astype(np.float32)
+    return np.clip(out, 0.0, 1.0), "relative_intensity"
+
+
+def sample_density_at_world_pts(
+    norm_density: np.ndarray,
+    spacing: tuple[float, float, float],
+    pts_world: np.ndarray,
+) -> np.ndarray:
+    """Trilinearly sample normalized CT density [0, 1] at world-space 3D coordinates."""
+    sp = np.maximum(np.asarray(spacing, dtype=np.float32), 1e-6)
+    vox_coords = (pts_world / sp[None, :]).T  # (3, N)
+    vals = ndimage.map_coordinates(norm_density, vox_coords, order=1, mode="constant", cval=0.0)
+    return np.clip(vals, 0.0, 1.0).astype(np.float32)
+
+
 def save_qc_snapshot(
     bone_mesh: trimesh.Trimesh,
     skin_mesh: trimesh.Trimesh,

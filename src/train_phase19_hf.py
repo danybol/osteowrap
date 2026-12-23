@@ -71,6 +71,13 @@ class Phase19Dataset(Dataset):
             region_id = int(data["body_region_id"]) if "body_region_id" in data else REGION_TO_ID["full_body"]
             scale_prior = float(data["scan_scale_prior"]) if "scan_scale_prior" in data else 1.0
             is_crop_bnd = data["is_crop_boundary"].astype(bool) if "is_crop_boundary" in data else np.zeros(len(q_pts), dtype=bool)
+            has_density_gt = bool(data["has_density_gt"]) if "has_density_gt" in data else False
+            q_density = data["query_density"].astype(np.float32) if "query_density" in data else np.zeros(len(q_pts), dtype=np.float32)
+            q_material = data["query_material"].astype(np.int64) if "query_material" in data else np.zeros(len(q_pts), dtype=np.int64)
+            q_exposed = data["query_is_exposed"].astype(np.float32) if "query_is_exposed" in data else np.zeros(len(q_pts), dtype=np.float32)
+            pres_id = int(data["preservation_state_id"]) if "preservation_state_id" in data else 0
+            log_phys_scale = float(data["log_physical_scale"]) if "log_physical_scale" in data else 0.0
+            has_phys_scale = bool(data["has_physical_scale"]) if "has_physical_scale" in data else False
 
         # OST-034: Synthetic cropping augmentation on full-body scans
         if self.augment and region_id == REGION_TO_ID["full_body"] and random.random() < self.crop_prob:
@@ -78,6 +85,7 @@ class Phase19Dataset(Dataset):
                 b_pts, b_nrm, q_pts, q_sdf
             )
             region_id = REGION_TO_ID.get(region_name, 0)
+            has_density_gt = False
 
         # Extract near-surface GT skin points for CVAE posterior & Hull-Flow OT
         surf_mask = np.abs(q_sdf) < 0.045
@@ -121,6 +129,13 @@ class Phase19Dataset(Dataset):
             torch.tensor(region_id, dtype=torch.long),
             torch.tensor(scale_prior, dtype=torch.float32),
             torch.from_numpy(is_crop_bnd),
+            torch.tensor(has_density_gt, dtype=torch.bool),
+            torch.from_numpy(q_density),
+            torch.from_numpy(q_material),
+            torch.from_numpy(q_exposed),
+            torch.tensor(pres_id, dtype=torch.long),
+            torch.tensor(log_phys_scale, dtype=torch.float32),
+            torch.tensor(has_phys_scale, dtype=torch.bool),
         )
 
 
@@ -128,6 +143,8 @@ def _apply_dropout(
     clade_id: torch.Tensor,
     trait_id: torch.Tensor,
     region_id: torch.Tensor | None = None,
+    pres_id: torch.Tensor | None = None,
+    has_phys_scale: torch.Tensor | None = None,
     p: float = 0.30,
 ):
     drop_c = torch.rand_like(clade_id.float()) < p
@@ -138,7 +155,13 @@ def _apply_dropout(
         return clade_in, trait_in
     drop_r = torch.rand_like(region_id.float()) < p
     region_in = torch.where(drop_r, torch.zeros_like(region_id), region_id)
-    return clade_in, trait_in, region_in
+    if pres_id is None or has_phys_scale is None:
+        return clade_in, trait_in, region_in
+    drop_p = torch.rand_like(pres_id.float()) < p
+    pres_in = torch.where(drop_p, torch.zeros_like(pres_id), pres_id)
+    drop_s = torch.rand_like(has_phys_scale.float()) < p
+    scale_mask_in = has_phys_scale & (~drop_s)
+    return clade_in, trait_in, region_in, pres_in, scale_mask_in
 
 
 def train_cvae_sdf(
@@ -168,7 +191,25 @@ def train_cvae_sdf(
         kl_w = kl_target * min(1.0, max(0.0, (epoch - 5) / 25.0))
         under_w = 1.35 if hybrid else 1.0
 
-        for bone_in, q_pts, q_sdf, skin_pts, _, clade_id, trait_id, region_id, scale_prior, is_crop_bnd in train_loader:
+        for (
+            bone_in,
+            q_pts,
+            q_sdf,
+            skin_pts,
+            _,
+            clade_id,
+            trait_id,
+            region_id,
+            scale_prior,
+            is_crop_bnd,
+            has_density_gt,
+            q_density,
+            q_material,
+            q_exposed,
+            pres_id,
+            log_phys_scale,
+            has_phys_scale,
+        ) in train_loader:
             bone_in = bone_in.to(device)
             # Subsample 2048 query points per batch for fast Eikonal autograd
             idx = torch.randperm(q_pts.shape[1])[:2048]
@@ -176,8 +217,12 @@ def train_cvae_sdf(
             sdf_sub = q_sdf[:, idx].to(device)
             loss_mask = (~is_crop_bnd[:, idx]).to(device)
             skin_pts = skin_pts.to(device)
-            clade_in, trait_in, region_in = _apply_dropout(
-                clade_id.to(device), trait_id.to(device), region_id.to(device)
+            clade_in, trait_in, region_in, pres_in, scale_mask_in = _apply_dropout(
+                clade_id.to(device),
+                trait_id.to(device),
+                region_id.to(device),
+                pres_id.to(device),
+                has_phys_scale.to(device),
             )
             scale_in = scale_prior.to(device)
 
@@ -192,6 +237,9 @@ def train_cvae_sdf(
             if hybrid:
                 fwd_kwargs["body_region_ids"] = region_in
                 fwd_kwargs["scan_scale_prior"] = scale_in
+                fwd_kwargs["preservation_state_ids"] = pres_in
+                fwd_kwargs["log_physical_scale"] = log_phys_scale.to(device)
+                fwd_kwargs["has_physical_scale"] = scale_mask_in
             pred_sdf, ctx = model(bone_in, q_sub, **fwd_kwargs)
             l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub, under_weight=under_w, loss_mask=loss_mask)
             l_eik = eikonal_loss(pred_sdf, q_sub, loss_mask=loss_mask)
@@ -201,6 +249,21 @@ def train_cvae_sdf(
             # Prevent prior std collapse (OST-029)
             l_prior_floor = F.relu(-2.5 - ctx["prior_logvar"]).mean()
             loss = l_sdf + 0.05 * l_eik + kl_w * l_kl + 0.01 * l_prior_floor
+
+            # OST-039: Masked Density/Material loss + geometric is_exposed BCE loss
+            if hybrid and "pred_density" in ctx:
+                m_dens = (has_density_gt.to(device).unsqueeze(1) & loss_mask).float()
+                if m_dens.sum() > 0:
+                    d_tgt = q_density[:, idx].to(device)
+                    l_dens = (F.smooth_l1_loss(ctx["pred_density"], d_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
+                    mat_tgt = q_material[:, idx].to(device)
+                    l_mat = (F.cross_entropy(ctx["pred_material_logits"].transpose(1, 2), mat_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
+                    loss = loss + 0.05 * l_dens + 0.02 * l_mat
+                exp_tgt = q_exposed[:, idx].to(device)
+                m_exp = loss_mask.float()
+                l_exp = (F.binary_cross_entropy_with_logits(ctx["pred_exposed_logits"], exp_tgt, reduction="none") * m_exp).sum() / m_exp.sum().clamp(min=1.0)
+                loss = loss + 0.02 * l_exp
+
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -214,7 +277,7 @@ def train_cvae_sdf(
         model.eval()
         val_loss = 0.0
         with torch.no_grad():
-            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _ in val_loader:
+            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
                 val_kwargs = dict(
                     clade_ids=clade_id.to(device),
                     trait_ids=trait_id.to(device),
@@ -223,6 +286,9 @@ def train_cvae_sdf(
                 if hybrid:
                     val_kwargs["body_region_ids"] = region_id.to(device)
                     val_kwargs["scan_scale_prior"] = scale_prior.to(device)
+                    val_kwargs["preservation_state_ids"] = pres_id.to(device)
+                    val_kwargs["log_physical_scale"] = log_phys_scale.to(device)
+                    val_kwargs["has_physical_scale"] = has_phys_scale.to(device)
                 pred = model(bone_in.to(device), q_pts.to(device), **val_kwargs)
                 val_loss += float(clamped_sdf_loss(pred, q_sdf.to(device)).item())
         val_loss /= max(1, len(val_loader))
@@ -245,7 +311,7 @@ def train_cvae_sdf(
     step_sz = (g[-1] - g[0]) / (grid_res - 1)
     cds = []
     with torch.no_grad():
-        for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _ in val_loader:
+        for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
             gt_mask = q_sdf.squeeze(0).abs() < 0.045
             if gt_mask.sum() < 50:
                 continue
@@ -258,6 +324,9 @@ def train_cvae_sdf(
             if hybrid:
                 enc_kwargs["body_region_ids"] = region_id.to(device)
                 enc_kwargs["scan_scale_prior"] = scale_prior.to(device)
+                enc_kwargs["preservation_state_ids"] = pres_id.to(device)
+                enc_kwargs["log_physical_scale"] = log_phys_scale.to(device)
+                enc_kwargs["has_physical_scale"] = has_phys_scale.to(device)
             ctx = model.encode_context(bone_in.to(device), **enc_kwargs)
             preds = []
             for i in range(0, len(grid_pts), 4096):
@@ -294,7 +363,7 @@ def train_hull_flow(
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
-        for bone_in, _, _, skin_pts, hull_verts, clade_id, trait_id, _, _, _ in train_loader:
+        for bone_in, _, _, skin_pts, hull_verts, clade_id, trait_id, *_ in train_loader:
             bone_in = bone_in.to(device)
             skin_pts = skin_pts.to(device)
             hull_verts = hull_verts.to(device)
@@ -332,7 +401,7 @@ def train_hull_flow(
         model.eval()
         cds = []
         with torch.no_grad():
-            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, _, _, _ in val_loader:
+            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, *_ in val_loader:
                 gt_mask = q_sdf.squeeze(0).abs() < 0.045
                 if gt_mask.sum() < 50:
                     continue

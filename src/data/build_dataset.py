@@ -11,7 +11,7 @@ import numpy as np
 import trimesh
 import yaml
 
-from src.data.traits import REGION_TO_ID
+from src.data.traits import PRESERVATION_TO_ID, REGION_TO_ID
 
 
 def compute_crop_boundary_mask(
@@ -128,6 +128,9 @@ def sample_specimen_npz(
     rng: np.random.Generator | None = None,
     body_region: str = "full_body",
     scan_scale_prior: float = 1.0,
+    preservation_state: str = "unknown",
+    physical_scale_m: float | None = None,
+    query_density: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     rng = rng or np.random.default_rng(42)
 
@@ -177,18 +180,36 @@ def sample_specimen_npz(
     query_sdf = np.where(inside, -dists, dists).astype(np.float32)
     query_occ = inside.astype(np.float32)
 
-    # OST-031: Dehydration diagnostic tag (fluid-preserved museum scans ~0.025-0.035)
-    gt_inside = inside
-    if gt_inside.any():
-        bone_tree = cKDTree(b_pts)
-        bone_dists, _ = bone_tree.query(query_pts[gt_inside], k=1)
-        gt_mean_thick = float(bone_dists.mean())
+    # Bone distance for dehydration diagnostic & geometric exposure supervision (OST-031, OST-039)
+    bone_tree = cKDTree(b_pts)
+    all_bone_dists, _ = bone_tree.query(query_pts, k=1)
+    if inside.any():
+        gt_mean_thick = float(all_bone_dists[inside].mean())
     else:
         gt_mean_thick = 0.0
     is_dehydrated = bool(0.0 < gt_mean_thick <= 0.038)
 
+    # Geometric is_exposed supervision: near bone surface AND near/outside skin surface
+    geom_exposed = (all_bone_dists <= 0.025) & (query_sdf >= -0.015)
+
+    has_density_gt = query_density is not None
+    if has_density_gt:
+        q_dens = np.clip(query_density.astype(np.float32), 0.0, 1.0)
+        q_mat = np.zeros(len(query_pts), dtype=np.int64)
+        q_mat[(q_dens >= 0.08) & (q_dens < 0.42)] = 1  # soft_tissue
+        q_mat[(q_dens >= 0.42) & (q_dens < 0.80)] = 2  # bone
+        q_mat[q_dens >= 0.80] = 3  # enamel_ivory
+        q_exp = geom_exposed | ((q_dens >= 0.72) & (query_sdf >= -0.025))
+    else:
+        q_dens = np.zeros(len(query_pts), dtype=np.float32)
+        q_mat = np.zeros(len(query_pts), dtype=np.int64)
+        q_exp = geom_exposed
+
     is_crop_bnd = compute_crop_boundary_mask(query_pts, b_pts, body_region=body_region)
     region_id = REGION_TO_ID.get(body_region.lower(), 0)
+    pres_id = PRESERVATION_TO_ID.get(preservation_state.lower(), 0)
+    has_scale = physical_scale_m is not None and float(physical_scale_m) > 0.0
+    log_scale = float(np.log(float(physical_scale_m))) if has_scale else 0.0
 
     return {
         "bone_points": b_pts.astype(np.float32),
@@ -201,6 +222,13 @@ def sample_specimen_npz(
         "body_region_id": np.array(region_id, dtype=np.int64),
         "scan_scale_prior": np.array(scan_scale_prior, dtype=np.float32),
         "is_crop_boundary": is_crop_bnd,
+        "has_density_gt": np.array(has_density_gt, dtype=bool),
+        "query_density": q_dens,
+        "query_material": q_mat,
+        "query_is_exposed": q_exp.astype(bool),
+        "preservation_state_id": np.array(pres_id, dtype=np.int64),
+        "log_physical_scale": np.array(log_scale, dtype=np.float32),
+        "has_physical_scale": np.array(has_scale, dtype=bool),
     }
 
 
@@ -342,9 +370,13 @@ def main() -> None:
             continue
         meta = _read_specimen_meta(raw_dir, spec_dir.name)
         body_region = str(meta.get("body_region", "full_body")).strip().lower()
+        pres_state = str(meta.get("preservation_state", "unknown")).strip().lower()
         bone_mesh = trimesh.load(spec_dir / "bone.ply", force="mesh")
         skin_mesh = trimesh.load(spec_dir / "skin.ply", force="mesh")
         b_norm, s_norm, _, radius = normalize_pair(bone_mesh, skin_mesh)
+        phys_scale = meta.get("physical_scale_m")
+        if phys_scale is None and meta.get("spacing_mm"):
+            phys_scale = float(2.0 * radius * 0.001)
         arrays = sample_specimen_npz(
             b_norm,
             s_norm,
@@ -353,6 +385,8 @@ def main() -> None:
             rng=rng,
             body_region=body_region,
             scan_scale_prior=float(meta.get("scan_scale_prior", 1.0)),
+            preservation_state=pres_state,
+            physical_scale_m=float(phys_scale) if phys_scale is not None else None,
         )
         is_deh = bool(arrays["is_dehydrated"])
         if is_deh:
