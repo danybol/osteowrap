@@ -138,7 +138,8 @@ def train_cvae_sdf(
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0.0
-        kl_w = (0.002 if hybrid else 0.01) * min(1.0, epoch / 15.0)
+        kl_target = 0.002 if hybrid else 0.005
+        kl_w = kl_target * min(1.0, max(0.0, (epoch - 5) / 25.0))
         under_w = 1.35 if hybrid else 1.0
 
         for bone_in, q_pts, q_sdf, skin_pts, _, clade_id, trait_id in train_loader:
@@ -162,8 +163,12 @@ def train_cvae_sdf(
             )
             l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub, under_weight=under_w)
             l_eik = eikonal_loss(pred_sdf, q_sub)
-            l_kl = kl_divergence_gaussians(ctx["post_mu"], ctx["post_logvar"], ctx["prior_mu"], ctx["prior_logvar"])
-            loss = l_sdf + 0.05 * l_eik + kl_w * l_kl
+            l_kl = kl_divergence_gaussians(
+                ctx["post_mu"], ctx["post_logvar"], ctx["prior_mu"], ctx["prior_logvar"], free_bits=0.10
+            )
+            # Prevent prior std collapse (OST-029)
+            l_prior_floor = F.relu(-2.5 - ctx["prior_logvar"]).mean()
+            loss = l_sdf + 0.05 * l_eik + kl_w * l_kl + 0.01 * l_prior_floor
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -256,8 +261,9 @@ def train_hull_flow(
             bone_in = bone_in.to(device)
             skin_pts = skin_pts.to(device)
             hull_verts = hull_verts.to(device)
-            # Subsample 1024 hull verts for fast Sinkhorn OT
-            h_idx = torch.randperm(hull_verts.shape[1], device=device)[:1024]
+            # Subsample 2048 hull verts for higher-res Sinkhorn OT (OST-030)
+            n_ot = min(2048, hull_verts.shape[1])
+            h_idx = torch.randperm(hull_verts.shape[1], device=device)[:n_ot]
             x0 = hull_verts[:, h_idx]
             with torch.no_grad():
                 x1 = sinkhorn_ot_match(x0, skin_pts)
@@ -271,7 +277,11 @@ def train_hull_flow(
             clade_in, trait_in = _apply_dropout(clade_id.to(device), trait_id.to(device))
             opt.zero_grad()
             v_pred = model(bone_in, x_t, t, clade_ids=clade_in, trait_ids=trait_in)
-            loss = F.smooth_l1_loss(v_pred, u_t, beta=0.05)
+            l_vel = F.smooth_l1_loss(v_pred, u_t, beta=0.05)
+            # Endpoint Chamfer term sharpens distal limbs (OST-030)
+            x1_pred = x_t + (1.0 - t_view) * v_pred
+            l_cd = chamfer_distance(x1_pred, skin_pts)
+            loss = l_vel + 0.25 * l_cd
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
@@ -294,8 +304,8 @@ def train_hull_flow(
                     bone_in.to(device),
                     clade_ids=clade_id.to(device),
                     trait_ids=trait_id.to(device),
-                    subdivisions=4,
-                    steps=12,
+                    subdivisions=5,
+                    steps=16,
                 )
                 pred_v = torch.from_numpy(meshes[0].vertices.astype(np.float32)).to(device)
                 cds.append(float(chamfer_distance(pred_v.unsqueeze(0), gt_surf.unsqueeze(0)).item()))
@@ -322,6 +332,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--hull-subdiv", type=int, default=5)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
@@ -336,8 +347,9 @@ def main() -> None:
         )
         ds_dir = Path(dl_dir)
 
-    train_ds = Phase19Dataset(ds_dir / "train", augment=True, smoke_limit=2 if args.smoke_test else None)
-    val_ds = Phase19Dataset(ds_dir / "val", augment=False, smoke_limit=1 if args.smoke_test else None)
+    hull_sub = args.hull_subdiv if args.arch == "hull_flow" else 4
+    train_ds = Phase19Dataset(ds_dir / "train", augment=True, hull_subdiv=hull_sub, smoke_limit=2 if args.smoke_test else None)
+    val_ds = Phase19Dataset(ds_dir / "val", augment=False, hull_subdiv=hull_sub, smoke_limit=1 if args.smoke_test else None)
     train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
 

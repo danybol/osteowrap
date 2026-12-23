@@ -173,7 +173,12 @@ class HybridHullEikonalSDF(nn.Module):
             "post_logvar": post_logvar,
         }
 
-    def decode_queries(self, ctx: dict[str, torch.Tensor], query_xyz: torch.Tensor) -> torch.Tensor:
+    def decode_queries(
+        self,
+        ctx: dict[str, torch.Tensor],
+        query_xyz: torch.Tensor,
+        protrusion_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
         min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.02)
         bridged_sdf = compute_bridged_sdf_rms(ctx["b_xyz_rms"], q_rms, grid_res=48, close_iters=1)
@@ -197,9 +202,19 @@ class HybridHullEikonalSDF(nn.Module):
                 q_tok = blk(q_tok, ctx["tokens"])
 
         alpha = torch.sigmoid(self.alpha_head(q_tok).squeeze(-1))
-        base_sdf = (1.0 - alpha) * min_bone_dist.squeeze(-1) + alpha * bridged_sdf.squeeze(-1)
         span = self.max_thickness - self.min_thickness
         thickness = self.min_thickness + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
+        if protrusion_mask is not None:
+            # protrusion_mask: (B, N_bone) bool -> project to nearest bone point per query
+            if protrusion_mask.shape[1] == ctx["b_xyz_rms"].shape[1]:
+                nn_bone = torch.cdist(q_rms, ctx["b_xyz_rms"], p=2).argmin(dim=-1)
+                near_prot = protrusion_mask.bool()[b_idx, nn_bone]
+            else:
+                near_prot = protrusion_mask.bool()
+            alpha = torch.where(near_prot, torch.zeros_like(alpha), alpha)
+            thickness = torch.where(near_prot, torch.zeros_like(thickness), thickness)
+
+        base_sdf = (1.0 - alpha) * min_bone_dist.squeeze(-1) + alpha * bridged_sdf.squeeze(-1)
         sdf_rms = base_sdf - thickness
         return sdf_rms * ctx["rms"].squeeze(-1)
 
@@ -212,6 +227,7 @@ class HybridHullEikonalSDF(nn.Module):
         skin_pts: torch.Tensor | None = None,
         sample_z: bool = False,
         return_stats: bool = False,
+        protrusion_mask: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         ctx = self.encode_context(
             bone_xyz_norm,
@@ -220,7 +236,7 @@ class HybridHullEikonalSDF(nn.Module):
             skin_pts=skin_pts,
             sample_z=sample_z,
         )
-        pred_sdf = self.decode_queries(ctx, query_xyz)
+        pred_sdf = self.decode_queries(ctx, query_xyz, protrusion_mask=protrusion_mask)
         if return_stats:
             return pred_sdf, ctx
         return pred_sdf

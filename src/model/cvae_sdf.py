@@ -185,7 +185,7 @@ class CVAEEikonalSDF(nn.Module):
         return torch.cat(feats, dim=-1)
 
     def _reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor, deterministic: bool = False) -> torch.Tensor:
-        logvar = logvar.clamp(-8.0, 4.0)
+        logvar = logvar.clamp(-4.0, 2.0)
         if deterministic:
             return mu
         std = torch.exp(0.5 * logvar)

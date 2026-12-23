@@ -171,14 +171,72 @@ def _largest_components(mask: np.ndarray, min_rel_size: float = 0.01, max_keep: 
     return np.isin(lbl, keep_ids)
 
 
-def _decimate_mesh(verts: np.ndarray, faces: np.ndarray, target_faces: int) -> trimesh.Trimesh:
-    if len(faces) > target_faces:
-        ratio = 1.0 - (target_faces / float(len(faces)))
-        ratio = float(np.clip(ratio, 0.05, 0.95))
-        verts, faces = fast_simplification.simplify(verts, faces, target_reduction=ratio)
-    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+def _anisotropic_closing_structure(spacing: tuple[float, float, float]) -> np.ndarray:
+    """Build a conservative physical-spacing-aware ellipsoidal structuring element (OST-036)."""
+    sp = np.maximum(np.asarray(spacing, dtype=np.float64), 1e-6)
+    rel = sp / sp.min()
+    # Keep closing conservative (max 2 voxels on finest axis, 1 on coarse axes) to avoid fusing extremities
+    radii = np.clip(np.round(2.0 / rel).astype(int), 1, 2)
+    grids = np.ogrid[-radii[0] : radii[0] + 1, -radii[1] : radii[1] + 1, -radii[2] : radii[2] + 1]
+    dist_sq = sum((g / max(float(r), 1.0)) ** 2 for g, r in zip(grids, radii))
+    return dist_sq <= 1.0
+
+
+def _keep_largest_mesh_component(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
+    comps = mesh.split(only_watertight=False)
+    if len(comps) <= 1:
+        return mesh
+    return max(comps, key=lambda c: len(c.faces))
+
+
+def _repair_mesh(mesh: trimesh.Trimesh, single_component: bool = False) -> trimesh.Trimesh:
+    if single_component:
+        mesh = _keep_largest_mesh_component(mesh)
+    if not mesh.is_watertight:
+        trimesh.repair.fill_holes(mesh)
+    trimesh.repair.fix_inversion(mesh)
     trimesh.repair.fix_normals(mesh)
     return mesh
+
+
+def _decimate_mesh(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    target_faces: int,
+    single_component: bool = False,
+) -> trimesh.Trimesh:
+    mesh = _repair_mesh(trimesh.Trimesh(vertices=verts, faces=faces, process=True), single_component=single_component)
+    if len(mesh.faces) <= target_faces:
+        return mesh
+
+    was_watertight = mesh.is_watertight
+    # Try target_faces, then gentler cap if decimation breaks watertightness (OST-037)
+    for cap in (target_faces, max(target_faces, 50000)):
+        if len(mesh.faces) <= cap:
+            continue
+        ratio = float(np.clip(1.0 - (cap / float(len(mesh.faces))), 0.05, 0.90))
+        v_s, f_s = fast_simplification.simplify(mesh.vertices, mesh.faces, target_reduction=ratio)
+        cand = _repair_mesh(trimesh.Trimesh(vertices=v_s, faces=f_s, process=True), single_component=single_component)
+        if not was_watertight or cand.is_watertight:
+            return cand
+    return mesh
+
+
+def audit_skin_mesh(bone_mesh: trimesh.Trimesh, skin_mesh: trimesh.Trimesh) -> tuple[bool, str]:
+    """Check watertightness, manifoldness, and extent sanity; return (ok, qc_reason) (OST-038)."""
+    if skin_mesh.extents.max() < bone_mesh.extents.max() * 0.95:
+        return False, "skin_smaller_than_bone"
+    if len(skin_mesh.faces) == 0 or len(bone_mesh.faces) == 0:
+        return False, "empty_mesh"
+    edges_sorted = np.sort(skin_mesh.edges_sorted, axis=1)
+    _, counts = np.unique(edges_sorted, axis=0, return_counts=True)
+    if (counts == 1).any():
+        return False, "open_boundary_holes"
+    if (counts > 2).any():
+        return False, "non_manifold_edges"
+    if not skin_mesh.is_watertight:
+        return False, "non_watertight_skin"
+    return True, "ok"
 
 
 def _is_jar_artifact(mask: np.ndarray) -> bool:
@@ -242,19 +300,22 @@ def extract_pair(
         raise ValueError("Degenerate volume intensity range.")
     norm = np.clip((vol - vmin) / (vmax - vmin), 0.0, 1.0)
 
-    # Low-density body / soft-tissue threshold (skin envelope)
-    fg = norm[norm > 0.02]
+    # Low-density body / soft-tissue threshold (OST-035: lower floor for thin epidermis/fascia)
+    fg = norm[norm > 0.015]
     if fg.size < 1000:
         raise ValueError("Insufficient foreground voxels for soft-tissue extraction.")
     otsu_low = float(threshold_otsu(fg)) if fg.size > 0 else 0.15
+    p_low = float(np.percentile(fg, 5))
+    close_struct = _anisotropic_closing_structure(spacing)
 
     skin_mask = None
-    for mult in (0.45, 0.70, 0.90):
-        skin_thresh = min(0.85, max(0.04, otsu_low * mult))
+    skin_thresh = 0.03
+    for mult in (0.30, 0.45, 0.65, 0.85):
+        skin_thresh = min(0.85, max(0.025, min(otsu_low * mult, max(p_low * 1.2, otsu_low * mult))))
         cand = norm > skin_thresh
         cand = _largest_components(cand, min_rel_size=0.1, max_keep=1)
         cand = _drop_ct_bed(cand, norm, skin_thresh)
-        cand = ndimage.binary_closing(cand, iterations=2)
+        cand = ndimage.binary_closing(cand, structure=close_struct, iterations=1)
         cand = ndimage.binary_fill_holes(cand)
         cand = _largest_components(cand, min_rel_size=0.5, max_keep=1)
         if not _is_jar_artifact(cand):
@@ -272,14 +333,22 @@ def extract_pair(
     if bone_mask.sum() < 500 or skin_mask.sum() < 2000:
         raise ValueError("Extracted bone or skin mask too small.")
 
-    b_verts, b_faces, _, _ = marching_cubes(bone_mask.astype(np.float32), level=0.5, spacing=spacing)
-    s_verts, s_faces, _, _ = marching_cubes(skin_mask.astype(np.float32), level=0.5, spacing=spacing)
+    # Pad binary masks by 1 voxel before marching_cubes so boundary-touching anatomy closes cleanly (OST-036)
+    b_pad = np.pad(bone_mask.astype(np.float32), 1, mode="constant", constant_values=0.0)
+    s_pad = np.pad(skin_mask.astype(np.float32), 1, mode="constant", constant_values=0.0)
+    sp_arr = np.asarray(spacing, dtype=np.float32)
 
-    bone_mesh = _decimate_mesh(b_verts, b_faces, target_faces)
-    skin_mesh = _decimate_mesh(s_verts, s_faces, target_faces)
+    b_verts, b_faces, _, _ = marching_cubes(b_pad, level=0.5, spacing=spacing)
+    s_verts, s_faces, _, _ = marching_cubes(s_pad, level=0.5, spacing=spacing)
+    b_verts = b_verts - sp_arr
+    s_verts = s_verts - sp_arr
 
-    if skin_mesh.extents.max() < bone_mesh.extents.max() * 0.95:
-        raise ValueError("Skin envelope smaller than bone mesh; likely bad threshold.")
+    bone_mesh = _decimate_mesh(b_verts, b_faces, target_faces, single_component=False)
+    skin_mesh = _decimate_mesh(s_verts, s_faces, target_faces, single_component=True)
+
+    qc_ok, qc_reason = audit_skin_mesh(bone_mesh, skin_mesh)
+    if not qc_ok:
+        raise ValueError(f"QC failed ({qc_reason}).")
 
     return bone_mesh, skin_mesh
 
@@ -350,10 +419,13 @@ def main() -> None:
             print(f"[ok] {spec_dir.name}: bone={len(bone_mesh.faces)}f skin={len(skin_mesh.faces)}f")
         except Exception as exc:
             print(f"[skip] {spec_dir.name}: {exc}")
+            msg = str(exc)
+            qc_reason = msg.split("(", 1)[1].rstrip(").") if msg.startswith("QC failed (") else type(exc).__name__
             skipped_by_id[spec_dir.name] = {
                 "id": spec_dir.name,
                 "reason": f"extract:{type(exc).__name__}",
-                "detail": str(exc),
+                "qc_reason": qc_reason,
+                "detail": msg,
             }
 
     skipped_path.parent.mkdir(parents=True, exist_ok=True)
