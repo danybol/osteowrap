@@ -247,7 +247,9 @@ def run_ost046_exposure_check(
 
         with torch.no_grad():
             ctx = model.encode_context(bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False)
-            _, aux = model.decode_queries(ctx, torch.from_numpy(b_pts).unsqueeze(0).to(device), return_aux=True)
+            _, aux = model.decode_queries(
+                ctx, torch.from_numpy(b_pts.astype(np.float32)).unsqueeze(0).to(device), return_aux=True
+            )
             p_exp = torch.sigmoid(aux["pred_exposed_logits"]).squeeze(0).cpu().numpy()
             p_den = aux["pred_density"].squeeze(0).cpu().numpy()
 
