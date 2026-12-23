@@ -100,6 +100,14 @@ def sinkhorn_ot_match(
     return torch.bmm(row_weights, x1)
 
 
+def _safe_cdist(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Differentiable Euclidean distance with finite 1st and 2nd derivatives at zero distance."""
+    a_sq = (a**2).sum(dim=-1, keepdim=True)
+    b_sq = (b**2).sum(dim=-1, keepdim=True).transpose(-1, -2)
+    dist_sq = (a_sq + b_sq - 2.0 * torch.matmul(a, b.transpose(-1, -2))).clamp(min=eps)
+    return torch.sqrt(dist_sq)
+
+
 def compute_bridged_sdf_rms(
     bone_xyz_rms: torch.Tensor,
     query_xyz_rms: torch.Tensor,
@@ -140,13 +148,13 @@ def compute_bridged_sdf_rms(
     for i in range(b):
         nz = torch.nonzero(boundary[i, 0], as_tuple=False)  # (K, 3)
         if nz.shape[0] == 0:
-            dists = torch.cdist(query_xyz_rms[i], bone_xyz_rms[i], p=2)
+            dists = _safe_cdist(query_xyz_rms[i], bone_xyz_rms[i])
         else:
             if nz.shape[0] > 4096:
                 perm = torch.randperm(nz.shape[0], device=device)[:4096]
                 nz = nz[perm]
             surf_pts = (nz.to(dtype) * step_sz) - extent
-            dists = torch.cdist(query_xyz_rms[i], surf_pts, p=2)
+            dists = _safe_cdist(query_xyz_rms[i], surf_pts)
         d = -tau * torch.logsumexp(-dists / tau, dim=-1)
         signed_d = torch.where(q_occ[i] > 0.5, -d, d)
         out_dists.append(signed_d)
@@ -156,7 +164,7 @@ def compute_bridged_sdf_rms(
 
 def smooth_min_cdist(query: torch.Tensor, ref: torch.Tensor, tau: float = 0.02) -> torch.Tensor:
     """Smooth differentiable approximation to cdist(query, ref).min(dim=-1).values for Eikonal stability."""
-    dists = torch.cdist(query, ref, p=2)
+    dists = _safe_cdist(query, ref)
     return -tau * torch.logsumexp(-dists / tau, dim=-1, keepdim=True)
 
 

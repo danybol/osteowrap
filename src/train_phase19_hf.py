@@ -264,6 +264,9 @@ def train_cvae_sdf(
                 l_exp = (F.binary_cross_entropy_with_logits(ctx["pred_exposed_logits"], exp_tgt, reduction="none") * m_exp).sum() / m_exp.sum().clamp(min=1.0)
                 loss = loss + 0.02 * l_exp
 
+            if not torch.isfinite(loss):
+                opt.zero_grad()
+                continue
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
