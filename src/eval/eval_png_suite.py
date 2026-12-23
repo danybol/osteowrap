@@ -473,9 +473,15 @@ def run_full_eval_suite(
             )
             p_exp = torch.sigmoid(aux_b["pred_exposed_logits"]).squeeze(0).float().cpu().numpy()
 
+        from scipy.ndimage import binary_fill_holes
+
         sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
         if smooth_sdf_sigma > 0.0:
             sdf_grid = gaussian_filter(sdf_grid, sigma=smooth_sdf_sigma)
+        inside = sdf_grid <= 0.0
+        hollow_air = binary_fill_holes(inside) & (~inside)
+        if np.any(hollow_air):
+            sdf_grid = np.where(hollow_air, -np.maximum(np.abs(sdf_grid), 0.01), sdf_grid)
         verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
         verts = verts * step + g[0]
         skin = trimesh.Trimesh(vertices=verts, faces=faces, process=True)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import torch
 import trimesh
@@ -108,55 +110,126 @@ def _safe_cdist(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8) -> torch.Te
     return torch.sqrt(dist_sq)
 
 
-def compute_bridged_sdf_rms(
+def _flood_fill_interior_holes(occ: torch.Tensor) -> torch.Tensor:
+    """Fill enclosed 3D interior voids in binary occupancy (B, 1, G, G, G) using 6-connected exterior flood-fill."""
+    empty = 1.0 - occ
+    ext = torch.zeros_like(occ)
+    ext[:, :, 0, :, :] = empty[:, :, 0, :, :]
+    ext[:, :, -1, :, :] = empty[:, :, -1, :, :]
+    ext[:, :, :, 0, :] = empty[:, :, :, 0, :]
+    ext[:, :, :, -1, :] = empty[:, :, :, -1, :]
+    ext[:, :, :, :, 0] = empty[:, :, :, :, 0]
+    ext[:, :, :, :, -1] = empty[:, :, :, :, -1]
+
+    max_steps = max(occ.shape[2], occ.shape[3], occ.shape[4]) * 2
+    for step in range(max_steps):
+        nbr = ext.clone()
+        nbr[:, :, 1:, :, :] = torch.maximum(nbr[:, :, 1:, :, :], ext[:, :, :-1, :, :])
+        nbr[:, :, :-1, :, :] = torch.maximum(nbr[:, :, :-1, :, :], ext[:, :, 1:, :, :])
+        nbr[:, :, :, 1:, :] = torch.maximum(nbr[:, :, :, 1:, :], ext[:, :, :, :-1, :])
+        nbr[:, :, :, :-1, :] = torch.maximum(nbr[:, :, :, :-1, :], ext[:, :, :, 1:, :])
+        nbr[:, :, :, :, 1:] = torch.maximum(nbr[:, :, :, :, 1:], ext[:, :, :, :, :-1])
+        nbr[:, :, :, :, :-1] = torch.maximum(nbr[:, :, :, :, :-1], ext[:, :, :, :, 1:])
+        nxt = nbr * empty
+        if (step + 1) % 8 == 0 and torch.equal(nxt, ext):
+            break
+        ext = nxt
+    return 1.0 - ext
+
+
+def precompute_bridged_volume_rms(
     bone_xyz_rms: torch.Tensor,
-    query_xyz_rms: torch.Tensor,
     grid_res: int = 80,
-    close_iters: int = 2,
+    close_iters: int | None = None,
+    close_radius: float = 0.33,
     extent: float = 2.6,
-) -> torch.Tensor:
-    """Fast GPU-native morphological-close bridged bone SDF (B, Q, 1) in RMS-normalized space."""
+    flood_fill: bool = True,
+) -> dict[str, Any]:
+    """Precompute morphologically-closed and hole-filled occupancy & surface points for bridged_sdf."""
     import torch.nn.functional as F
 
     b, _, _ = bone_xyz_rms.shape
     device = bone_xyz_rms.device
     dtype = bone_xyz_rms.dtype
+    step_sz = (2.0 * extent) / (grid_res - 1)
+    if close_iters is None:
+        close_iters = max(2, int(round(close_radius / step_sz)))
 
-    # Map [-extent, extent] -> [0, grid_res - 1]
     coords = ((bone_xyz_rms + extent) / (2.0 * extent) * (grid_res - 1)).long().clamp(0, grid_res - 1)
     occ = torch.zeros((b, 1, grid_res, grid_res, grid_res), device=device, dtype=dtype)
     b_idx = torch.arange(b, device=device)[:, None]
     occ[b_idx, 0, coords[..., 0], coords[..., 1], coords[..., 2]] = 1.0
 
-    # Morphological closing: dilate then erode
+    # Morphological closing: dilate -> (optional) interior flood-fill -> erode
+    # Flood-filling while dilated prevents 1-voxel diagonal leaks; eroding afterward restores exact outer boundary.
     for _ in range(close_iters):
         occ = F.max_pool3d(occ, kernel_size=3, stride=1, padding=1)
+    if flood_fill:
+        occ = _flood_fill_interior_holes(occ)
     for _ in range(close_iters):
         occ = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
 
-    # Identify boundary voxels (occ > 0.5 and 6-neighbor min < 0.5)
     eroded = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
     boundary = (occ > 0.5) & (eroded < 0.5)
-
-    # Light 3D box smoothing on occ for smoother trilinear interior/exterior transition
     occ_smooth = F.avg_pool3d(occ, kernel_size=3, stride=1, padding=1)
 
-    # Sample query occupancy via trilinear grid_sample (note: grid_sample expects (z, y, x) order!)
-    q_grid = (query_xyz_rms / extent).clamp(-1.0, 1.0)[..., [2, 1, 0]].view(b, 1, 1, -1, 3)
-    q_occ = F.grid_sample(occ_smooth, q_grid, mode="bilinear", padding_mode="zeros", align_corners=True).view(b, -1)
-
-    out_dists = []
-    step_sz = (2.0 * extent) / (grid_res - 1)
-    tau = 0.025
+    surf_pts_list: list[torch.Tensor | None] = []
     for i in range(b):
-        nz = torch.nonzero(boundary[i, 0], as_tuple=False)  # (K, 3)
+        nz = torch.nonzero(boundary[i, 0], as_tuple=False)
         if nz.shape[0] == 0:
-            dists = _safe_cdist(query_xyz_rms[i], bone_xyz_rms[i])
+            surf_pts_list.append(None)
         else:
             if nz.shape[0] > 6144:
                 perm = torch.randperm(nz.shape[0], device=device)[:6144]
                 nz = nz[perm]
-            surf_pts = (nz.to(dtype) * step_sz) - extent
+            surf_pts_list.append((nz.to(dtype) * step_sz) - extent)
+
+    return {
+        "occ_smooth": occ_smooth,
+        "surf_pts_list": surf_pts_list,
+        "extent": extent,
+    }
+
+
+def compute_bridged_sdf_rms(
+    bone_xyz_rms: torch.Tensor,
+    query_xyz_rms: torch.Tensor,
+    grid_res: int = 80,
+    close_iters: int | None = None,
+    close_radius: float = 0.33,
+    extent: float = 2.6,
+    flood_fill: bool = True,
+    precomputed: dict[str, Any] | None = None,
+) -> torch.Tensor:
+    """Fast GPU-native morphological-close + flood-fill bridged bone SDF (B, Q, 1) in RMS-normalized space."""
+    import torch.nn.functional as F
+
+    b = bone_xyz_rms.shape[0]
+    if precomputed is None:
+        precomputed = precompute_bridged_volume_rms(
+            bone_xyz_rms,
+            grid_res=grid_res,
+            close_iters=close_iters,
+            close_radius=close_radius,
+            extent=extent,
+            flood_fill=flood_fill,
+        )
+
+    occ_smooth = precomputed["occ_smooth"]
+    surf_pts_list = precomputed["surf_pts_list"]
+    ext_val = float(precomputed["extent"])
+
+    # Sample query occupancy via trilinear grid_sample (grid_sample expects (z, y, x) order)
+    q_grid = (query_xyz_rms / ext_val).clamp(-1.0, 1.0)[..., [2, 1, 0]].view(b, 1, 1, -1, 3)
+    q_occ = F.grid_sample(occ_smooth, q_grid, mode="bilinear", padding_mode="zeros", align_corners=True).view(b, -1)
+
+    out_dists = []
+    tau = 0.025
+    for i in range(b):
+        surf_pts = surf_pts_list[i]
+        if surf_pts is None:
+            dists = _safe_cdist(query_xyz_rms[i], bone_xyz_rms[i])
+        else:
             dists = _safe_cdist(query_xyz_rms[i], surf_pts)
         d = -tau * torch.logsumexp(-dists / tau, dim=-1)
         signed_d = torch.where(q_occ[i] > 0.5, -d, d)

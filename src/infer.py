@@ -103,8 +103,12 @@ def infer_mesh(
             else:
                 preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
-    from scipy.ndimage import gaussian_filter
+    from scipy.ndimage import binary_fill_holes, gaussian_filter
     sdf_grid = gaussian_filter(sdf_grid, sigma=0.75)
+    inside = sdf_grid <= 0.0
+    hollow_air = binary_fill_holes(inside) & (~inside)
+    if np.any(hollow_air):
+        sdf_grid = np.where(hollow_air, -np.maximum(np.abs(sdf_grid), 0.01), sdf_grid)
 
     if not (sdf_grid.min() < 0.0 < sdf_grid.max()):
         raise RuntimeError(

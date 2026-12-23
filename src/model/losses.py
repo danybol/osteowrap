@@ -76,3 +76,23 @@ def kl_divergence_gaussians(
     )
     return torch.clamp(kl_per_dim, min=free_bits).sum(dim=-1).mean()
 
+
+def alpha_void_prior_loss(
+    alpha: torch.Tensor,
+    min_bone_dist: torch.Tensor,
+    bridged_sdf: torch.Tensor,
+    is_exposed: torch.Tensor | None = None,
+    loss_mask: torch.Tensor | None = None,
+    dist_thresh: float = 0.18,
+) -> torch.Tensor:
+    """OST-054: Soft prior encouraging alpha(q) -> 1.0 (bridged_sdf) in deep interior voids."""
+    void_w = torch.sigmoid((min_bone_dist.detach() - dist_thresh) / 0.05) * (bridged_sdf.detach() < 0.0).float()
+    if is_exposed is not None:
+        void_w = void_w * (1.0 - is_exposed.detach()).clamp(0.0, 1.0)
+    if loss_mask is not None:
+        void_w = void_w * loss_mask.to(void_w.dtype)
+    denom = void_w.sum()
+    if denom <= 1e-6:
+        return alpha.sum() * 0.0
+    return (((1.0 - alpha) ** 2) * void_w).sum() / denom
+

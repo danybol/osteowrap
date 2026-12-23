@@ -34,7 +34,13 @@ from src.model.cvae_sdf import CVAEEikonalSDF
 from src.model.geometry import generate_genus0_outer_hull, sinkhorn_ot_match
 from src.model.hull_flow import HullToSkinFlowNet
 from src.model.hybrid_sdf import HybridHullEikonalSDF
-from src.model.losses import chamfer_distance, clamped_sdf_loss, eikonal_loss, kl_divergence_gaussians
+from src.model.losses import (
+    alpha_void_prior_loss,
+    chamfer_distance,
+    clamped_sdf_loss,
+    eikonal_loss,
+    kl_divergence_gaussians,
+)
 
 
 class Phase19Dataset(Dataset):
@@ -269,6 +275,17 @@ def train_cvae_sdf(
                 l_sdf_smooth = (((pred_sdf_pert - taylor_pred) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
                 l_alpha_smooth = (((ctx["alpha"] - aux_pert["alpha"]) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
                 loss = loss + 0.15 * l_sdf_smooth + 0.05 * l_alpha_smooth
+
+            # OST-054: Soft prior encouraging alpha(q) -> 1.0 (bridged_sdf) in deep interior voids
+            if hybrid and "min_bone_dist" in ctx and "bridged_sdf" in ctx:
+                l_alpha_void = alpha_void_prior_loss(
+                    ctx["alpha"],
+                    ctx["min_bone_dist"],
+                    ctx["bridged_sdf"],
+                    is_exposed=q_exposed[:, idx].to(device),
+                    loss_mask=loss_mask,
+                )
+                loss = loss + 0.08 * l_alpha_void
 
             # OST-039 & OST-051: Masked Density/Material loss + pos-weighted near-bone is_exposed BCE
             if hybrid and "pred_density" in ctx:

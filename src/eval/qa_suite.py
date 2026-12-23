@@ -248,6 +248,111 @@ def check_orientation_and_aspect(bone: trimesh.Trimesh, skin: trimesh.Trimesh) -
     }
 
 
+def check_cavity_bridging(
+    bone: trimesh.Trimesh,
+    skin: trimesh.Trimesh,
+    b_pts: np.ndarray | None = None,
+    q_pts: np.ndarray | None = None,
+    q_sdf: np.ndarray | None = None,
+    pred_q_sdf: np.ndarray | None = None,
+    n_samples: int = 1200,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """(6) OST-055: Cavity-bridging gate (torso/pelvis convex-hull fill ratio + Mid-Flesh / Deep-Cavity FN)."""
+    from scipy.spatial import cKDTree
+
+    if len(bone.vertices) < 8 or len(skin.faces) < 4:
+        return {
+            "torso_hull_fill_ratio": 0.0,
+            "mid_flesh_fn": 1.0,
+            "deep_cavity_fn": 1.0,
+            "fn_source": "degenerate",
+            "status": "FAIL",
+        }
+
+    b_v = np.asarray(bone.vertices, dtype=np.float64)
+    ext = b_v.max(axis=0) - b_v.min(axis=0)
+    h_ax = 0 if ext[0] >= ext[1] else 1
+    h_min = float(b_v[:, h_ax].min())
+    lo, hi = h_min + 0.28 * float(ext[h_ax]), h_min + 0.78 * float(ext[h_ax])
+    torso_v = b_v[(b_v[:, h_ax] >= lo) & (b_v[:, h_ax] <= hi)]
+    if len(torso_v) < 8:
+        torso_v = b_v
+
+    hull = trimesh.Trimesh(vertices=torso_v, process=False).convex_hull
+    rng = np.random.default_rng(seed)
+    bmin, bmax = hull.bounds[0], hull.bounds[1]
+    interior_batches = []
+    collected = 0
+    for _ in range(12):
+        cand = rng.uniform(bmin, bmax, size=(n_samples * 2, 3))
+        inside_h = hull.contains(cand)
+        if np.any(inside_h):
+            pts_in = cand[inside_h]
+            interior_batches.append(pts_in)
+            collected += len(pts_in)
+            if collected >= n_samples:
+                break
+
+    if collected >= 20:
+        interior = np.vstack(interior_batches)[:n_samples]
+    else:
+        surf_h, _ = trimesh.sample.sample_surface(hull, n_samples)
+        radii = rng.uniform(0.05, 0.90, size=(n_samples, 1))
+        interior = hull.centroid[None, :] + (surf_h - hull.centroid[None, :]) * radii
+
+    if skin.is_watertight:
+        in_skin = skin.contains(interior)
+    else:
+        in_skin = trimesh.proximity.signed_distance(skin, interior) >= 0.0
+
+    fill_ratio = float(np.mean(in_skin))
+
+    if b_pts is None:
+        if len(bone.faces) > 0:
+            b_pts, _ = trimesh.sample.sample_surface(bone, 4096)
+        else:
+            b_pts = b_v
+
+    tree_b = cKDTree(np.asarray(b_pts, dtype=np.float64))
+    min_b_int, _ = tree_b.query(interior, k=1)
+
+    mid_mask = (min_b_int >= 0.08) & (min_b_int < 0.20)
+    deep_mask = min_b_int >= 0.20
+    hull_mid_fn = float(1.0 - np.mean(in_skin[mid_mask])) if np.sum(mid_mask) >= 10 else float(1.0 - fill_ratio)
+    hull_deep_fn = float(1.0 - np.mean(in_skin[deep_mask])) if np.sum(deep_mask) >= 10 else float(1.0 - fill_ratio)
+
+    fn_source = "torso_hull"
+    mid_fn = hull_mid_fn
+    deep_fn = hull_deep_fn
+
+    if q_pts is not None and q_sdf is not None and pred_q_sdf is not None:
+        min_b_q, _ = tree_b.query(np.asarray(q_pts, dtype=np.float64), k=1)
+        gt_in = np.asarray(q_sdf) <= 0.0
+        pred_out = np.asarray(pred_q_sdf) > 0.0
+        cm_mid = gt_in & (min_b_q >= 0.08) & (min_b_q < 0.20)
+        cm_deep = gt_in & (min_b_q >= 0.20)
+        if np.sum(cm_mid) > 10:
+            mid_fn = float(np.mean(pred_out[cm_mid]))
+            fn_source = "gt_sdf"
+        if np.sum(cm_deep) > 10:
+            deep_fn = float(np.mean(pred_out[cm_deep]))
+            fn_source = "gt_sdf"
+
+    status = _gate(
+        fill_ratio,
+        pass_ok=(fill_ratio >= 0.70 and mid_fn <= 0.45 and deep_fn <= 0.55),
+        warn_ok=(fill_ratio >= 0.50 and mid_fn <= 0.65 and deep_fn <= 0.75),
+    )
+    return {
+        "torso_hull_fill_ratio": round(fill_ratio, 4),
+        "mid_flesh_fn": round(mid_fn, 4),
+        "deep_cavity_fn": round(deep_fn, 4),
+        "fn_source": fn_source,
+        "status": status,
+    }
+
+
 def run_qa_for_specimen(
     bone: trimesh.Trimesh,
     skin: trimesh.Trimesh,
@@ -259,16 +364,28 @@ def run_qa_for_specimen(
     anterior_mask: np.ndarray | None = None,
     before_vol: float | None = None,
     after_vol: float | None = None,
+    q_pts: np.ndarray | None = None,
+    q_sdf: np.ndarray | None = None,
+    pred_q_sdf: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Run all 5 OST-052 QA checks and compute an overall PASS/WARN/FAIL verdict."""
+    """Run all OST-052 + OST-055 QA checks and compute an overall PASS/WARN/FAIL verdict."""
     c1 = check_connected_components(skin)
     c2 = check_surface_roughness(skin)
     c5 = check_orientation_and_aspect(bone, skin)
+    c6 = check_cavity_bridging(
+        bone,
+        skin,
+        b_pts=b_pts,
+        q_pts=q_pts,
+        q_sdf=q_sdf,
+        pred_q_sdf=pred_q_sdf,
+    )
 
     checks: dict[str, Any] = {
         "connected_components": c1,
         "surface_roughness": c2,
         "orientation_aspect": c5,
+        "cavity_bridging": c6,
     }
 
     if model is not None and ctx is not None and device is not None:
@@ -292,18 +409,19 @@ def run_qa_for_specimen(
 
 
 def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
-    """Format multi-specimen OST-052 QA report as a concise Markdown table."""
+    """Format multi-specimen OST-052/055 QA report as a concise Markdown table."""
     lines = [
-        "# OST-052 Automated Mesh & Field QA Report",
+        "# OST-052 / OST-055 Automated Mesh & Field QA Report",
         "",
-        "| Target | Overall | Components (Island %) | Laplacian Energy | Normal Var (rad) | alpha Grad RMS | p_exp Ant / Global | Axis Cos |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Target | Overall | Components (Island %) | Laplacian Energy | Normal Var (rad) | alpha Grad RMS | p_exp Ant / Global | Axis Cos | Torso Fill / Deep-Cav FN |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for name, res in report.items():
         ch = res["checks"]
         cc = ch["connected_components"]
         sr = ch["surface_roughness"]
         oa = ch["orientation_aspect"]
+        cb = ch.get("cavity_bridging", {})
         al = ch.get("alpha_smoothness", {})
         ex = ch.get("exposure_contrast", {})
         al_str = f"{al.get('alpha_grad_rms', '-')} ({al.get('status', '-')})" if al else "-"
@@ -312,12 +430,18 @@ def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
             if ex
             else "-"
         )
+        cb_str = (
+            f"{cb.get('torso_hull_fill_ratio', '-')} / {cb.get('deep_cavity_fn', '-')} [{cb.get('status', '-')}]"
+            if cb
+            else "-"
+        )
         lines.append(
             f"| {name} | **{res['overall_status']}** | "
             f"{cc['num_components']} ({cc['floating_island_vol_pct']}%) [{cc['status']}] | "
             f"{sr['laplacian_energy_mean']} [{sr['status']}] | "
             f"{sr['normal_var_mean_rad']} | "
             f"{al_str} | {ex_str} | "
-            f"{oa['axis_cos_sim']} [{oa['status']}] |"
+            f"{oa['axis_cos_sim']} [{oa['status']}] | "
+            f"{cb_str} |"
         )
     return "\n".join(lines) + "\n"

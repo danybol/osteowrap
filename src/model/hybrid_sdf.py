@@ -7,7 +7,13 @@ import torch.nn as nn
 
 from src.data.traits import BODY_REGIONS, MATERIAL_CLASSES, PRESERVATION_STATES
 from src.model.cvae_sdf import MultiScaleLocalBoneEncoder
-from src.model.geometry import compute_bridged_sdf_rms, compute_rms_params, normalize_by_rms, smooth_min_cdist
+from src.model.geometry import (
+    compute_bridged_sdf_rms,
+    compute_rms_params,
+    normalize_by_rms,
+    precompute_bridged_volume_rms,
+    smooth_min_cdist,
+)
 from src.model.transformer import CrossAttentionBlock
 
 
@@ -209,6 +215,7 @@ class HybridHullEikonalSDF(nn.Module):
 
         z_tok = self.z_proj(z).unsqueeze(1)
         tokens = self.encoder(torch.cat([z_tok, c_tok.unsqueeze(1), r_tok, sc_tok, pres_tok, phys_tok, t_toks, b_tok], dim=1))
+        bridged_vol = precompute_bridged_volume_rms(b_xyz_rms, grid_res=80, close_radius=0.33, flood_fill=True)
         return {
             "centroid": centroid,
             "rms": rms,
@@ -216,6 +223,7 @@ class HybridHullEikonalSDF(nn.Module):
             "anchor_xyz": anchor_xyz,
             "anchor_frames": anchor_frames,
             "tokens": tokens,
+            "bridged_vol": bridged_vol,
             "prior_mu": prior_mu,
             "prior_logvar": prior_logvar,
             "post_mu": post_mu,
@@ -232,7 +240,14 @@ class HybridHullEikonalSDF(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
         min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.025)
-        bridged_sdf = compute_bridged_sdf_rms(ctx["b_xyz_rms"], q_rms, grid_res=80, close_iters=2)
+        bridged_sdf = compute_bridged_sdf_rms(
+            ctx["b_xyz_rms"],
+            q_rms,
+            grid_res=80,
+            close_radius=0.33,
+            flood_fill=True,
+            precomputed=ctx.get("bridged_vol"),
+        )
 
         a_dists = torch.cdist(q_rms, ctx["anchor_xyz"], p=2)
         nn_idx = a_dists.argmin(dim=-1)
@@ -279,6 +294,8 @@ class HybridHullEikonalSDF(nn.Module):
         if return_aux:
             aux = {
                 "alpha": alpha,
+                "min_bone_dist": min_bone_dist.squeeze(-1),
+                "bridged_sdf": bridged_sdf.squeeze(-1),
                 "pred_density": torch.sigmoid(self.density_head(q_tok).squeeze(-1)),
                 "pred_material_logits": self.material_head(q_tok),
                 "pred_exposed_logits": exposed_logits,
