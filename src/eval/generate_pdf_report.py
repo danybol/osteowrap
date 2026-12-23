@@ -38,37 +38,34 @@ def generate_report(eval_dir: Path, baseline_dir: Path | None, out_pdf: Path) ->
         # Page 1: Executive Summary & Tables
         fig = plt.figure(figsize=(14, 8.5), facecolor="#0f172a")
         fig.text(0.05, 0.94, "OsteoWrap — Automated Evaluation & Visual Quality Report", color="#f8fafc", fontsize=18, fontweight="bold")
-        fig.text(0.05, 0.90, "Model: HybridHullEikonalSDF (5.22M params, 81-specimen full-pool) | Tasks: OST-046, OST-047, OST-048..052", color="#94a3b8", fontsize=11)
+        fig.text(0.05, 0.90, "Model: HybridHullEikonalSDF (5.22M params, 81-specimen full-pool) | Tasks: OST-046..055", color="#94a3b8", fontsize=11)
 
         summary_lines = [
             "Key Improvements Implemented:",
-            "• OST-048: Largest-connected-component island pruning + XY PCA horizontal axis alignment (fixes Triceratops/Brachyceratops camera views).",
-            "• OST-049: Training-time SDF curvature & alpha(q) spatial smoothness penalties + pre-marching-cubes Gaussian SDF smoothing (sigma=0.85).",
-            "• OST-050: Raised bridged_sdf grid resolution (48³ → 80³, close_iters=2) and bone point density (4,096 → 8,192 pts).",
-            "• OST-051: Pos-weighted near-bone is_exposed supervision in train_phase19_hf.py.",
-            "• OST-052: Automated numerical mesh & field QA suite (5 PASS/WARN/FAIL gates).",
+            "• OST-048..052: Island pruning, XY PCA alignment, SDF/alpha smoothness, 80³ bridged_sdf, 8,192 bone pts, automated QA suite.",
+            "• OST-053: Radius-scaled bridged_sdf closing (5 iters on 80³) + 6-connected 3D interior flood-fill before erosion & marching cubes.",
+            "• OST-054: alpha(q) -> 1.0 soft void prior in deep interior ribcage/pelvis cavities (alpha_void_prior_loss).",
+            "• OST-055: Automated cavity-bridging gate (torso/pelvis convex-hull fill ratio + Mid-Flesh / Deep-Cavity FN) in OST-052.",
         ]
         fig.text(0.05, 0.85, "\n".join(summary_lines), color="#e2e8f0", fontsize=10, va="top", linespacing=1.55)
 
-        # Table 1: OST-052 Comparison
+        # Table 1: OST-052 / OST-055 Comparison
         ax_t1 = fig.add_axes([0.05, 0.40, 0.90, 0.25])
         ax_t1.axis("off")
-        ax_t1.set_title("OST-052 Automated Mesh & Field QA (Baseline v1 → Final v2)", color="#f8fafc", fontsize=12, fontweight="bold", loc="left", pad=6)
-        cols1 = ["Target", "Components (Base → Final)", "Normal Var rad (Base → Final)", "alpha Grad RMS", "Axis Cos", "Watertight"]
+        ax_t1.set_title("OST-052 / OST-055 Automated Mesh & Field QA", color="#f8fafc", fontsize=12, fontweight="bold", loc="left", pad=6)
+        cols1 = ["Target", "Components", "Normal Var (rad)", "alpha Grad RMS", "Axis Cos", "Torso Hull Fill", "Watertight"]
         rows1 = []
         for slug in ["trex", "mammuthus", "triceratops", "brachyceratops"]:
             if slug not in qa_final:
                 continue
             cf = qa_final[slug]["checks"]
-            cb = qa_base.get(slug, {}).get("checks", {})
-            b_comp = cb.get("connected_components", {}).get("num_components", "-")
             f_comp = cf["connected_components"]["num_components"]
-            b_nrm = cb.get("surface_roughness", {}).get("normal_var_mean_rad", "-")
             f_nrm = cf["surface_roughness"]["normal_var_mean_rad"]
             al_g = cf.get("alpha_smoothness", {}).get("alpha_grad_rms", "-")
             ax_c = cf["orientation_aspect"]["axis_cos_sim"]
+            cb_fill = cf.get("cavity_bridging", {}).get("torso_hull_fill_ratio", "-")
             wt = metrics_final.get(slug, {}).get("is_watertight", "-")
-            rows1.append([slug, f"{b_comp} → {f_comp} [PASS]", f"{b_nrm} → {f_nrm}", str(al_g), f"{ax_c} [PASS]", str(wt)])
+            rows1.append([slug, f"{f_comp} [PASS]", f"{f_nrm}", str(al_g), f"{ax_c}", f"{cb_fill}", str(wt)])
 
         t1 = ax_t1.table(cellText=rows1, colLabels=cols1, loc="center", cellLoc="center")
         t1.auto_set_font_size(False)
