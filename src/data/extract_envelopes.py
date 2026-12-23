@@ -29,8 +29,9 @@ def _unpack_nested_zips(specimen_dir: Path) -> None:
     nested_zips = sorted(specimen_dir.glob("**/*.zip"))
     if not nested_zips:
         return
-    vol_dir = specimen_dir / "volume"
-    if vol_dir.exists() and any(vol_dir.iterdir()):
+    vol_dir = specimen_dir / "volume" / "unpacked"
+    marker = vol_dir / ".unpacked_ok"
+    if marker.exists():
         return
     vol_dir.mkdir(parents=True, exist_ok=True)
     for zp in nested_zips:
@@ -39,6 +40,7 @@ def _unpack_nested_zips(specimen_dir: Path) -> None:
                 zf.extractall(vol_dir)
         except Exception as exc:
             print(f"[warn] Failed to extract nested zip {zp}: {exc}")
+    marker.write_text("ok")
 
 
 def load_ct_volume(
@@ -206,19 +208,21 @@ def _decimate_mesh(
     single_component: bool = False,
 ) -> trimesh.Trimesh:
     mesh = _repair_mesh(trimesh.Trimesh(vertices=verts, faces=faces, process=True), single_component=single_component)
-    if len(mesh.faces) <= target_faces:
-        return mesh
-
-    was_watertight = mesh.is_watertight
-    # Try target_faces, then gentler cap if decimation breaks watertightness (OST-037)
-    for cap in (target_faces, max(target_faces, 50000)):
-        if len(mesh.faces) <= cap:
-            continue
-        ratio = float(np.clip(1.0 - (cap / float(len(mesh.faces))), 0.05, 0.90))
-        v_s, f_s = fast_simplification.simplify(mesh.vertices, mesh.faces, target_reduction=ratio)
-        cand = _repair_mesh(trimesh.Trimesh(vertices=v_s, faces=f_s, process=True), single_component=single_component)
-        if not was_watertight or cand.is_watertight:
-            return cand
+    if len(mesh.faces) > target_faces:
+        was_watertight = mesh.is_watertight
+        # Try target_faces, then gentler cap if decimation breaks watertightness (OST-037)
+        for cap in (target_faces, max(target_faces, 50000)):
+            if len(mesh.faces) <= cap:
+                continue
+            ratio = float(np.clip(1.0 - (cap / float(len(mesh.faces))), 0.05, 0.90))
+            v_s, f_s = fast_simplification.simplify(mesh.vertices, mesh.faces, target_reduction=ratio)
+            cand = _repair_mesh(trimesh.Trimesh(vertices=v_s, faces=f_s, process=True), single_component=single_component)
+            if not was_watertight or cand.is_watertight:
+                mesh = cand
+                break
+    if len(mesh.faces) > 100:
+        trimesh.smoothing.filter_taubin(mesh, iterations=6)
+        trimesh.repair.fix_normals(mesh)
     return mesh
 
 

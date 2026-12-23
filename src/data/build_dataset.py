@@ -156,17 +156,22 @@ def sample_specimen_npz(
     from scipy.spatial import cKDTree
 
     sdf_mesh = skin_mesh
-    if len(skin_mesh.faces) > 4000:
+    for cap in (4000, 12000, 25000):
+        if len(skin_mesh.faces) <= cap:
+            break
         import fast_simplification
-        ratio = 1.0 - (4000.0 / len(skin_mesh.faces))
+        ratio = 1.0 - (float(cap) / len(skin_mesh.faces))
         sv, sf = fast_simplification.simplify(
             skin_mesh.vertices,
             skin_mesh.faces,
-            target_reduction=float(np.clip(ratio, 0.05, 0.98)),
+            target_reduction=float(np.clip(ratio, 0.05, 0.99)),
         )
         cand_mesh = trimesh.Trimesh(vertices=sv, faces=sf, process=True)
-        if cand_mesh.is_watertight:
+        if cand_mesh.is_watertight or cap == 25000:
+            if not cand_mesh.is_watertight:
+                trimesh.repair.fill_holes(cand_mesh)
             sdf_mesh = cand_mesh
+            break
 
     surf_pts, _ = trimesh.sample.sample_surface(sdf_mesh, 40000)
     tree = cKDTree(surf_pts)

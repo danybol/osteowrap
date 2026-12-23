@@ -16,7 +16,7 @@ data:
   skipped_log: "data/skipped.json"
   target_specimens: 25
   min_specimens: 10
-  max_volume_dim: 256
+  max_volume_dim: 512
   bone_points: 4096
   query_points: 16384
   target_faces: 30000
