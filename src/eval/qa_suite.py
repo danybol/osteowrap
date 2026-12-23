@@ -1,0 +1,323 @@
+"""OST-052: Automated numerical mesh & field QA suite (JSON + PASS/WARN/FAIL gates)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+import trimesh
+
+
+def _gate(val: float, pass_ok: bool, warn_ok: bool) -> str:
+    if pass_ok:
+        return "PASS"
+    if warn_ok:
+        return "WARN"
+    return "FAIL"
+
+
+def check_connected_components(skin: trimesh.Trimesh) -> dict[str, Any]:
+    """(1) Connected-component count & floating-island volume %."""
+    if len(skin.faces) == 0:
+        return {
+            "num_components": 0,
+            "largest_comp_vol_pct": 0.0,
+            "floating_island_vol_pct": 100.0,
+            "num_tiny_islands": 0,
+            "status": "FAIL",
+        }
+    comps = skin.split(only_watertight=False)
+    vols = []
+    for c in comps:
+        v = float(abs(c.volume)) if c.is_watertight else float(abs(c.area) * 1e-3)
+        if v <= 1e-12:
+            v = float(len(c.faces)) * 1e-9
+        vols.append(v)
+    vols_arr = np.sort(np.array(vols, dtype=np.float64))[::-1]
+    total = float(vols_arr.sum())
+    largest_pct = float(100.0 * vols_arr[0] / max(total, 1e-12))
+    island_pct = float(max(0.0, 100.0 - largest_pct))
+    tiny_count = int(np.sum((vols_arr / max(total, 1e-12)) < 0.005))
+    num_comp = len(comps)
+    status = _gate(
+        island_pct,
+        pass_ok=(num_comp == 1 or (island_pct <= 0.1 and num_comp <= 2)),
+        warn_ok=(island_pct <= 2.0 and num_comp <= 5),
+    )
+    return {
+        "num_components": num_comp,
+        "largest_comp_vol_pct": round(largest_pct, 4),
+        "floating_island_vol_pct": round(island_pct, 4),
+        "num_tiny_islands": tiny_count,
+        "status": status,
+    }
+
+
+def check_surface_roughness(skin: trimesh.Trimesh) -> dict[str, Any]:
+    """(2) Surface roughness / Laplacian curvature energy & normal-variation score (lumpiness proxy)."""
+    if len(skin.faces) < 4 or len(skin.vertices) < 4:
+        return {
+            "laplacian_energy_mean": 0.0,
+            "laplacian_energy_p95": 0.0,
+            "normal_var_mean_rad": 0.0,
+            "normal_var_p95_rad": 0.0,
+            "sharp_crease_pct": 0.0,
+            "status": "FAIL",
+        }
+
+    # Use largest component to avoid degenerate tiny fragments skewing edge stats
+    comps = skin.split(only_watertight=False)
+    mesh = max(comps, key=lambda m: len(m.faces)) if len(comps) > 1 else skin
+
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    edges = np.asarray(mesh.edges_unique, dtype=np.int64)
+    e_vecs = verts[edges[:, 1]] - verts[edges[:, 0]]
+    mean_edge = float(np.mean(np.linalg.norm(e_vecs, axis=1)))
+    mean_edge = max(mean_edge, 1e-8)
+
+    n_v = len(verts)
+    nbr_sum = np.zeros_like(verts)
+    nbr_cnt = np.zeros(n_v, dtype=np.float64)
+    np.add.at(nbr_sum, edges[:, 0], verts[edges[:, 1]])
+    np.add.at(nbr_sum, edges[:, 1], verts[edges[:, 0]])
+    np.add.at(nbr_cnt, edges[:, 0], 1.0)
+    np.add.at(nbr_cnt, edges[:, 1], 1.0)
+    valid = nbr_cnt > 0
+    lap = np.zeros_like(verts)
+    lap[valid] = verts[valid] - (nbr_sum[valid] / nbr_cnt[valid, None])
+    lap_norm = np.linalg.norm(lap[valid], axis=1) / mean_edge
+
+    lap_mean = float(np.mean(lap_norm)) if len(lap_norm) > 0 else 0.0
+    lap_p95 = float(np.quantile(lap_norm, 0.95)) if len(lap_norm) > 0 else 0.0
+
+    angles = np.asarray(mesh.face_adjacency_angles, dtype=np.float64)
+    if len(angles) > 0:
+        nrm_mean = float(np.mean(angles))
+        nrm_p95 = float(np.quantile(angles, 0.95))
+        sharp_pct = float(np.mean(angles > np.deg2rad(35.0)) * 100.0)
+    else:
+        nrm_mean = nrm_p95 = sharp_pct = 0.0
+
+    status = _gate(
+        lap_mean,
+        pass_ok=(lap_mean < 0.14 and nrm_mean < 0.24),
+        warn_ok=(lap_mean < 0.24 and nrm_mean < 0.36),
+    )
+    return {
+        "laplacian_energy_mean": round(lap_mean, 5),
+        "laplacian_energy_p95": round(lap_p95, 5),
+        "normal_var_mean_rad": round(nrm_mean, 5),
+        "normal_var_p95_rad": round(nrm_p95, 5),
+        "sharp_crease_pct": round(sharp_pct, 3),
+        "status": status,
+    }
+
+
+def check_alpha_smoothness(
+    model: Any,
+    ctx: dict[str, torch.Tensor],
+    device: torch.device,
+    sample_pts: np.ndarray,
+    eps: float = 0.02,
+) -> dict[str, Any]:
+    """(3) alpha(q) spatial gradient smoothness via finite differences around near-surface points."""
+    if not hasattr(model, "decode_queries"):
+        return {"alpha_mean": 0.0, "alpha_std": 0.0, "alpha_grad_rms": 0.0, "alpha_grad_p95": 0.0, "status": "WARN"}
+
+    n_pts = min(1024, len(sample_pts))
+    idx = np.linspace(0, len(sample_pts) - 1, n_pts, dtype=int)
+    base = sample_pts[idx].astype(np.float32)
+
+    # 3-axis finite difference
+    offsets = np.eye(3, dtype=np.float32) * eps
+    grads_sq = np.zeros(n_pts, dtype=np.float64)
+    alpha_center = None
+
+    def _eval_alpha(pts_np: np.ndarray) -> np.ndarray:
+        outs = []
+        with torch.no_grad():
+            for i in range(0, len(pts_np), 4096):
+                q = torch.from_numpy(pts_np[i : i + 4096]).unsqueeze(0).to(device)
+                _, aux = model.decode_queries(ctx, q, return_aux=True)
+                if "alpha" in aux:
+                    outs.append(aux["alpha"].squeeze(0).float().cpu().numpy())
+                else:
+                    return np.zeros(len(pts_np), dtype=np.float32)
+        return np.concatenate(outs, axis=0)
+
+    alpha_center = _eval_alpha(base)
+    if alpha_center is None or np.all(alpha_center == 0.0):
+        return {"alpha_mean": 0.0, "alpha_std": 0.0, "alpha_grad_rms": 0.0, "alpha_grad_p95": 0.0, "status": "WARN"}
+
+    for axis in range(3):
+        a_pos = _eval_alpha(base + offsets[axis][None, :])
+        a_neg = _eval_alpha(base - offsets[axis][None, :])
+        da = (a_pos - a_neg) / (2.0 * eps)
+        grads_sq += da.astype(np.float64) ** 2
+
+    grad_mag = np.sqrt(grads_sq)
+    grad_rms = float(np.sqrt(np.mean(grads_sq)))
+    grad_p95 = float(np.quantile(grad_mag, 0.95))
+    status = _gate(grad_rms, pass_ok=(grad_rms < 3.5), warn_ok=(grad_rms < 6.0))
+    return {
+        "alpha_mean": round(float(np.mean(alpha_center)), 4),
+        "alpha_std": round(float(np.std(alpha_center)), 4),
+        "alpha_grad_rms": round(grad_rms, 4),
+        "alpha_grad_p95": round(grad_p95, 4),
+        "status": status,
+    }
+
+
+def check_exposure_contrast(
+    p_exposed: np.ndarray,
+    anterior_mask: np.ndarray,
+    before_vol: float | None = None,
+    after_vol: float | None = None,
+) -> dict[str, Any]:
+    """(4) Anterior vs global p_exposed contrast & protrusion volume delta."""
+    g_mean = float(np.mean(p_exposed))
+    ant = p_exposed[anterior_mask] if np.any(anterior_mask) else p_exposed
+    a_mean = float(np.mean(ant))
+    a_p95 = float(np.quantile(ant, 0.95))
+    a_max = float(np.max(ant))
+    contrast = float(a_mean / max(g_mean, 1e-4))
+
+    vol_delta_pct = None
+    if before_vol is not None and after_vol is not None and before_vol > 1e-8:
+        vol_delta_pct = float((before_vol - after_vol) / before_vol * 100.0)
+
+    status = _gate(
+        a_mean,
+        pass_ok=(a_mean >= 0.25 and contrast >= 1.5) or (a_p95 >= 0.45 and contrast >= 1.5),
+        warn_ok=(a_mean >= 0.12 or a_p95 >= 0.22),
+    )
+    out: dict[str, Any] = {
+        "p_exposed_global_mean": round(g_mean, 4),
+        "p_exposed_anterior_mean": round(a_mean, 4),
+        "p_exposed_anterior_p95": round(a_p95, 4),
+        "p_exposed_anterior_max": round(a_max, 4),
+        "exposure_contrast": round(contrast, 3),
+        "status": status,
+    }
+    if vol_delta_pct is not None:
+        out["protrusion_vol_delta_pct"] = round(vol_delta_pct, 3)
+    return out
+
+
+def check_orientation_and_aspect(bone: trimesh.Trimesh, skin: trimesh.Trimesh) -> dict[str, Any]:
+    """(5) Principal-axis orientation & aspect-ratio sanity check + bone containment."""
+    if len(bone.vertices) < 4 or len(skin.vertices) < 4:
+        return {"axis_cos_sim": 0.0, "aspect_ratio_match": 0.0, "status": "FAIL"}
+    b_v = np.asarray(bone.sample(2048) if len(bone.faces) > 0 else bone.vertices, dtype=np.float64)
+    s_v = np.asarray(skin.sample(2048) if len(skin.faces) > 0 else skin.vertices, dtype=np.float64)
+
+    def _pca(v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        c = v - v.mean(axis=0)
+        cov = np.cov(c.T)
+        evals, evecs = np.linalg.eigh(cov)
+        order = np.argsort(evals)[::-1]
+        return np.sqrt(np.maximum(evals[order], 1e-12)), evecs[:, order]
+
+    b_std, b_axes = _pca(b_v)
+    s_std, s_axes = _pca(s_v)
+    axis_cos = float(abs(np.dot(b_axes[:, 0], s_axes[:, 0])))
+
+    b_ar = float(b_std[0] / max(b_std[1], 1e-8))
+    s_ar = float(s_std[0] / max(s_std[1], 1e-8))
+    ar_match = float(s_ar / max(b_ar, 1e-8))
+
+    b_ext = b_v.max(axis=0) - b_v.min(axis=0)
+    s_ext = s_v.max(axis=0) - s_v.min(axis=0)
+    ext_ratio = (s_ext / np.maximum(b_ext, 1e-8)).round(3).tolist()
+
+    status = _gate(
+        axis_cos,
+        pass_ok=(axis_cos >= 0.92 and 0.65 <= ar_match <= 1.30),
+        warn_ok=(axis_cos >= 0.80 and 0.50 <= ar_match <= 1.50),
+    )
+    return {
+        "axis_cos_sim": round(axis_cos, 4),
+        "bone_aspect_1_2": round(b_ar, 3),
+        "skin_aspect_1_2": round(s_ar, 3),
+        "aspect_ratio_match": round(ar_match, 3),
+        "skin_to_bone_extent_xyz": ext_ratio,
+        "status": status,
+    }
+
+
+def run_qa_for_specimen(
+    bone: trimesh.Trimesh,
+    skin: trimesh.Trimesh,
+    model: Any | None = None,
+    ctx: dict[str, torch.Tensor] | None = None,
+    device: torch.device | None = None,
+    b_pts: np.ndarray | None = None,
+    p_exposed: np.ndarray | None = None,
+    anterior_mask: np.ndarray | None = None,
+    before_vol: float | None = None,
+    after_vol: float | None = None,
+) -> dict[str, Any]:
+    """Run all 5 OST-052 QA checks and compute an overall PASS/WARN/FAIL verdict."""
+    c1 = check_connected_components(skin)
+    c2 = check_surface_roughness(skin)
+    c5 = check_orientation_and_aspect(bone, skin)
+
+    checks: dict[str, Any] = {
+        "connected_components": c1,
+        "surface_roughness": c2,
+        "orientation_aspect": c5,
+    }
+
+    if model is not None and ctx is not None and device is not None:
+        s_pts = skin.sample(min(1024, max(256, len(skin.vertices))))
+        checks["alpha_smoothness"] = check_alpha_smoothness(model, ctx, device, s_pts)
+
+    if p_exposed is not None and anterior_mask is not None:
+        checks["exposure_contrast"] = check_exposure_contrast(
+            p_exposed, anterior_mask, before_vol=before_vol, after_vol=after_vol
+        )
+
+    statuses = [v["status"] for v in checks.values()]
+    if "FAIL" in statuses:
+        overall = "FAIL"
+    elif "WARN" in statuses:
+        overall = "WARN"
+    else:
+        overall = "PASS"
+
+    return {"overall_status": overall, "checks": checks}
+
+
+def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
+    """Format multi-specimen OST-052 QA report as a concise Markdown table."""
+    lines = [
+        "# OST-052 Automated Mesh & Field QA Report",
+        "",
+        "| Target | Overall | Components (Island %) | Laplacian Energy | Normal Var (rad) | alpha Grad RMS | p_exp Ant / Global | Axis Cos |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for name, res in report.items():
+        ch = res["checks"]
+        cc = ch["connected_components"]
+        sr = ch["surface_roughness"]
+        oa = ch["orientation_aspect"]
+        al = ch.get("alpha_smoothness", {})
+        ex = ch.get("exposure_contrast", {})
+        al_str = f"{al.get('alpha_grad_rms', '-')} ({al.get('status', '-')})" if al else "-"
+        ex_str = (
+            f"{ex.get('p_exposed_anterior_mean', '-')} / {ex.get('p_exposed_global_mean', '-')} ({ex.get('status', '-')})"
+            if ex
+            else "-"
+        )
+        lines.append(
+            f"| {name} | **{res['overall_status']}** | "
+            f"{cc['num_components']} ({cc['floating_island_vol_pct']}%) [{cc['status']}] | "
+            f"{sr['laplacian_energy_mean']} [{sr['status']}] | "
+            f"{sr['normal_var_mean_rad']} | "
+            f"{al_str} | {ex_str} | "
+            f"{oa['axis_cos_sim']} [{oa['status']}] |"
+        )
+    return "\n".join(lines) + "\n"

@@ -298,3 +298,234 @@ def run_ost046_exposure_check(
     plt.close(fig)
     (out_dir / "ost046_exposure_metrics.json").write_text(json.dumps(results, indent=2))
     return results
+
+
+def prune_floating_islands(mesh: trimesh.Trimesh, min_vol_frac: float = 0.01) -> trimesh.Trimesh:
+    """OST-048: Remove detached floating shards/wisps smaller than min_vol_frac of largest component."""
+    if len(mesh.faces) == 0:
+        return mesh
+    comps = mesh.split(only_watertight=False)
+    if len(comps) <= 1:
+        return mesh
+    vols = [float(abs(c.volume)) if c.is_watertight else float(abs(c.area) * 1e-3) for c in comps]
+    max_v = max(vols)
+    kept = [c for c, v in zip(comps, vols) if v >= max_v * min_vol_frac]
+    if not kept:
+        kept = [comps[int(np.argmax(vols))]]
+    if len(kept) == 1:
+        return kept[0]
+    return trimesh.util.concatenate(kept)
+
+
+def _auto_feature_regions(b_norm: trimesh.Trimesh) -> list[tuple[str, np.ndarray, float, float, float]]:
+    """Select 6 anatomical close-up regions (Anterior/Skull, Mid-Torso, Pelvis, Tail/Posterior, Dorsal, Distal Limbs)."""
+    v = b_norm.vertices
+    ext = v.max(axis=0) - v.min(axis=0)
+    # Longest horizontal axis (X or Y)
+    horiz_axis = 0 if ext[0] >= ext[1] else 1
+    azim_side = -90.0 if horiz_axis == 0 else 0.0
+    azim_front = 0.0 if horiz_axis == 0 else -90.0
+
+    # Anterior 15%, Mid 40-60%, Posterior 85%, Lower 15% (distal limbs)
+    q15 = np.quantile(v[:, horiz_axis], 0.12)
+    q85 = np.quantile(v[:, horiz_axis], 0.88)
+    z_lo = np.quantile(v[:, 2], 0.15)
+    z_hi = np.quantile(v[:, 2], 0.85)
+
+    ant_pts = v[v[:, horiz_axis] <= q15]
+    post_pts = v[v[:, horiz_axis] >= q85]
+    limb_pts = v[v[:, 2] <= z_lo]
+    dorsal_pts = v[v[:, 2] >= z_hi]
+    mid_mask = (v[:, horiz_axis] > np.quantile(v[:, horiz_axis], 0.35)) & (v[:, horiz_axis] < np.quantile(v[:, horiz_axis], 0.65))
+    mid_pts = v[mid_mask] if mid_mask.sum() > 10 else v
+    pelvis_mask = (v[:, horiz_axis] > np.quantile(v[:, horiz_axis], 0.60)) & (v[:, horiz_axis] < np.quantile(v[:, horiz_axis], 0.82))
+    pelvis_pts = v[pelvis_mask] if pelvis_mask.sum() > 10 else v
+
+    return [
+        ("Anterior / Skull & Teeth/Tusks", ant_pts.mean(axis=0), 0.34, 14, azim_front + 20),
+        ("Torso & Ribcage", mid_pts.mean(axis=0), 0.42, 12, azim_side),
+        ("Pelvis & Hindlimb Root", pelvis_pts.mean(axis=0), 0.38, 14, azim_side),
+        ("Posterior / Tail Base", post_pts.mean(axis=0), 0.38, 14, azim_side),
+        ("Dorsal Ridge / Spine", dorsal_pts.mean(axis=0), 0.42, 55, azim_side),
+        ("Distal Limbs", limb_pts.mean(axis=0), 0.38, 12, azim_side),
+    ]
+
+
+def run_full_eval_suite(
+    ckpt_path: Path,
+    targets_dir: Path,
+    out_dir: Path,
+    grid_res: int = 128,
+    n_bone_pts: int = 4096,
+    prune_islands: bool = False,
+    smooth_sdf_sigma: float = 0.0,
+) -> dict[str, Any]:
+    """Run OST-047 overviews/closeups + OST-046 exposure + OST-052 automated QA across all available targets."""
+    from scipy.ndimage import gaussian_filter
+
+    from src.data.traits import BODY_REGIONS, PRESERVATION_STATES, REGION_TO_ID
+    from src.eval.qa_suite import format_qa_markdown, run_qa_for_specimen
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = HybridHullEikonalSDF().to(device)
+    state = torch.load(ckpt_path, map_location=device)
+    model.load_state_dict(state["model_state_dict"])
+    model.eval()
+
+    target_specs = [
+        {
+            "slug": "trex",
+            "label": "T. rex (Smithsonian)",
+            "file": "smithsonian_trex.glb",
+            "clade": "crocodylia",
+            "traits": GENUS_TRAIT_PRIORS["tyrannosaurus"],
+            "palette": "trex",
+        },
+        {
+            "slug": "triceratops",
+            "label": "Triceratops (Smithsonian)",
+            "file": "smithsonian_triceratops.ply",
+            "clade": "crocodylia",
+            "traits": GENUS_TRAIT_PRIORS["triceratops"],
+            "palette": "ceratopsian",
+        },
+        {
+            "slug": "brachyceratops",
+            "label": "Brachyceratops (Smithsonian)",
+            "file": "smithsonian_brachyceratops.glb",
+            "clade": "crocodylia",
+            "traits": GENUS_TRAIT_PRIORS["triceratops"],
+            "palette": "ceratopsian",
+        },
+        {
+            "slug": "mammuthus",
+            "label": "Mammuthus (Smithsonian)",
+            "file": "smithsonian_mammuthus.glb",
+            "clade": "mammalia",
+            "traits": {"habitat": "terrestrial", "climate": "temperate", "diet": "herbivore", "posture": "quadruped", "size_tier": "giant"},
+            "palette": "mammuthus",
+        },
+    ]
+
+    pres_id = torch.tensor([PRESERVATION_STATES.index("fresh_live")], dtype=torch.long, device=device)
+    reg_id = torch.tensor([REGION_TO_ID["full_body"]], dtype=torch.long, device=device)
+
+    g = np.linspace(-1.45, 1.45, grid_res, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
+    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    step = (g[-1] - g[0]) / (grid_res - 1)
+
+    qa_report: dict[str, Any] = {}
+    metrics_report: dict[str, Any] = {}
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ost046_res: dict[str, Any] = {}
+    trex_p = targets_dir / "smithsonian_trex.glb"
+    mammoth_p = targets_dir / "smithsonian_mammuthus.glb"
+    if trex_p.exists() and mammoth_p.exists():
+        ost046_res = run_ost046_exposure_check(model, device, trex_p, mammoth_p, out_dir)
+
+    for spec in target_specs:
+        mesh_path = targets_dir / spec["file"]
+        if not mesh_path.exists():
+            continue
+        raw = trimesh.load(mesh_path, force="mesh")
+        centroid = raw.vertices.mean(axis=0)
+        radius = float(np.linalg.norm(raw.vertices - centroid, axis=1).max())
+        b_norm = raw.copy()
+        b_norm.vertices = (raw.vertices - centroid) / radius
+
+        b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, n_bone_pts)
+        b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
+        bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
+        clade_id = torch.tensor([CLADE_TO_ID[spec["clade"]]], dtype=torch.long, device=device)
+        trait_ids = torch.tensor([encode_traits(spec["traits"])], dtype=torch.long, device=device)
+
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
+            ctx = model.encode_context(
+                bone_in,
+                clade_ids=clade_id,
+                trait_ids=trait_ids,
+                body_region_ids=reg_id,
+                preservation_state_ids=pres_id,
+                sample_z=False,
+            )
+            preds = []
+            for i in range(0, len(grid_pts), 32768):
+                chunk = torch.from_numpy(grid_pts[i : i + 32768]).unsqueeze(0).to(device)
+                preds.append(model.decode_queries(ctx, chunk, use_exposure_floor=True).squeeze(0).float().cpu().numpy())
+            _, aux_b = model.decode_queries(
+                ctx, torch.from_numpy(b_pts.astype(np.float32)).unsqueeze(0).to(device), return_aux=True
+            )
+            p_exp = torch.sigmoid(aux_b["pred_exposed_logits"]).squeeze(0).float().cpu().numpy()
+
+        sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
+        if smooth_sdf_sigma > 0.0:
+            sdf_grid = gaussian_filter(sdf_grid, sigma=smooth_sdf_sigma)
+        verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
+        verts = verts * step + g[0]
+        skin = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+        if prune_islands:
+            skin = prune_floating_islands(skin, min_vol_frac=0.01)
+
+        skin.export(out_dir / f"{spec['slug']}_skin.ply")
+        render_overview_png(b_norm, skin, out_dir / f"ost047_{spec['slug']}_overview.png", spec["label"], spec["palette"])
+        regions = _auto_feature_regions(b_norm)
+        render_feature_closeups_png(
+            b_norm, skin, out_dir / f"ost047_{spec['slug']}_closeups.png", spec["label"], spec["palette"], regions
+        )
+
+        # Anterior mask along longest horizontal axis
+        ext = b_pts.max(axis=0) - b_pts.min(axis=0)
+        h_ax = 0 if ext[0] >= ext[1] else 1
+        ant_mask = b_pts[:, h_ax] <= np.quantile(b_pts[:, h_ax], 0.12)
+        b_vol = ost046_res.get("trex_jaws" if spec["slug"] == "trex" else "mammuthus_tusks", {}).get("before_vol")
+        a_vol = ost046_res.get("trex_jaws" if spec["slug"] == "trex" else "mammuthus_tusks", {}).get("after_vol")
+
+        qa_report[spec["slug"]] = run_qa_for_specimen(
+            b_norm,
+            skin,
+            model=model,
+            ctx=ctx,
+            device=device,
+            b_pts=b_pts,
+            p_exposed=p_exp,
+            anterior_mask=ant_mask,
+            before_vol=b_vol if spec["slug"] in ("trex", "mammuthus") else None,
+            after_vol=a_vol if spec["slug"] in ("trex", "mammuthus") else None,
+        )
+        metrics_report[spec["slug"]] = compute_mesh_metrics(b_norm, skin)
+        print(f"[{spec['slug']}] QA={qa_report[spec['slug']]['overall_status']} | faces={len(skin.faces)} | wt={skin.is_watertight}")
+
+    (out_dir / "ost052_qa_report.json").write_text(json.dumps(qa_report, indent=2))
+    md_text = format_qa_markdown(qa_report)
+    (out_dir / "ost052_qa_report.md").write_text(md_text)
+    (out_dir / "ost047_metrics.json").write_text(json.dumps(metrics_report, indent=2))
+    print("\n" + md_text)
+    return qa_report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="OST-046, OST-047 & OST-052 Automated PNG & Numerical QA Suite")
+    parser.add_argument("--ckpt", type=Path, required=True)
+    parser.add_argument("--targets-dir", type=Path, default=Path("data/fossils"))
+    parser.add_argument("--out-dir", type=Path, default=Path("outputs/eval_suite"))
+    parser.add_argument("--grid-res", type=int, default=128)
+    parser.add_argument("--n-bone-pts", type=int, default=4096)
+    parser.add_argument("--prune-islands", action="store_true")
+    parser.add_argument("--smooth-sdf-sigma", type=float, default=0.0)
+    args = parser.parse_args()
+    run_full_eval_suite(
+        ckpt_path=args.ckpt,
+        targets_dir=args.targets_dir,
+        out_dir=args.out_dir,
+        grid_res=args.grid_res,
+        n_bone_pts=args.n_bone_pts,
+        prune_islands=args.prune_islands,
+        smooth_sdf_sigma=args.smooth_sdf_sigma,
+    )
+
+
+if __name__ == "__main__":
+    main()
+

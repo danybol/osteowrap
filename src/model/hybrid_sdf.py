@@ -278,6 +278,7 @@ class HybridHullEikonalSDF(nn.Module):
 
         if return_aux:
             aux = {
+                "alpha": alpha,
                 "pred_density": torch.sigmoid(self.density_head(q_tok).squeeze(-1)),
                 "pred_material_logits": self.material_head(q_tok),
                 "pred_exposed_logits": exposed_logits,
