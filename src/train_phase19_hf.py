@@ -242,7 +242,18 @@ def train_cvae_sdf(
                 fwd_kwargs["has_physical_scale"] = scale_mask_in
             pred_sdf, ctx = model(bone_in, q_sub, **fwd_kwargs)
             l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub, under_weight=under_w, loss_mask=loss_mask)
-            l_eik = eikonal_loss(pred_sdf, q_sub, loss_mask=loss_mask)
+
+            grads = torch.autograd.grad(
+                outputs=pred_sdf.sum(),
+                inputs=q_sub,
+                create_graph=True,
+                retain_graph=True,
+                only_inputs=True,
+            )[0]
+            grad_norm = torch.sqrt((grads**2).sum(dim=-1) + 1e-8)
+            m_valid = loss_mask.float()
+            l_eik = (((grad_norm - 1.0) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
+
             l_kl = kl_divergence_gaussians(
                 ctx["post_mu"], ctx["post_logvar"], ctx["prior_mu"], ctx["prior_logvar"], free_bits=0.10
             )
@@ -250,7 +261,16 @@ def train_cvae_sdf(
             l_prior_floor = F.relu(-2.5 - ctx["prior_logvar"]).mean()
             loss = l_sdf + 0.05 * l_eik + kl_w * l_kl + 0.01 * l_prior_floor
 
-            # OST-039: Masked Density/Material loss + geometric is_exposed BCE loss
+            # OST-049: Spatial SDF curvature & alpha(q) smoothness penalty
+            if hybrid and "alpha" in ctx:
+                q_pert = (q_sub.detach() + 0.025 * torch.randn_like(q_sub)).detach()
+                pred_sdf_pert, aux_pert = model.decode_queries(ctx, q_pert, return_aux=True)
+                taylor_pred = pred_sdf + (grads * (q_pert - q_sub)).sum(dim=-1)
+                l_sdf_smooth = (((pred_sdf_pert - taylor_pred) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
+                l_alpha_smooth = (((ctx["alpha"] - aux_pert["alpha"]) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
+                loss = loss + 0.15 * l_sdf_smooth + 0.05 * l_alpha_smooth
+
+            # OST-039 & OST-051: Masked Density/Material loss + pos-weighted near-bone is_exposed BCE
             if hybrid and "pred_density" in ctx:
                 m_dens = (has_density_gt.to(device).unsqueeze(1) & loss_mask).float()
                 if m_dens.sum() > 0:
@@ -260,9 +280,15 @@ def train_cvae_sdf(
                     l_mat = (F.cross_entropy(ctx["pred_material_logits"].transpose(1, 2), mat_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
                     loss = loss + 0.05 * l_dens + 0.02 * l_mat
                 exp_tgt = q_exposed[:, idx].to(device)
-                m_exp = loss_mask.float()
-                l_exp = (F.binary_cross_entropy_with_logits(ctx["pred_exposed_logits"], exp_tgt, reduction="none") * m_exp).sum() / m_exp.sum().clamp(min=1.0)
-                loss = loss + 0.02 * l_exp
+                # Focus exposure supervision near bone/surface & upweight positive exposed protrusions (OST-051)
+                near_bone = (torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values <= 0.12) | (exp_tgt > 0.5)
+                m_exp = (loss_mask & near_bone).float()
+                pos_w = torch.tensor([12.0], device=device, dtype=exp_tgt.dtype)
+                l_exp = (
+                    F.binary_cross_entropy_with_logits(ctx["pred_exposed_logits"], exp_tgt, pos_weight=pos_w, reduction="none")
+                    * m_exp
+                ).sum() / m_exp.sum().clamp(min=1.0)
+                loss = loss + 0.06 * l_exp
 
             if not torch.isfinite(loss):
                 opt.zero_grad()

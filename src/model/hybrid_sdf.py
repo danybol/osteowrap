@@ -231,8 +231,8 @@ class HybridHullEikonalSDF(nn.Module):
         return_aux: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
-        min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.02)
-        bridged_sdf = compute_bridged_sdf_rms(ctx["b_xyz_rms"], q_rms, grid_res=48, close_iters=1)
+        min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.025)
+        bridged_sdf = compute_bridged_sdf_rms(ctx["b_xyz_rms"], q_rms, grid_res=80, close_iters=2)
 
         a_dists = torch.cdist(q_rms, ctx["anchor_xyz"], p=2)
         nn_idx = a_dists.argmin(dim=-1)

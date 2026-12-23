@@ -68,7 +68,7 @@ def infer_mesh(
 
     b_norm = bone_mesh.copy()
     b_norm.vertices = (bone_mesh.vertices - centroid) / radius
-    b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 4096)
+    b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 8192)
     b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
     clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
@@ -103,6 +103,8 @@ def infer_mesh(
             else:
                 preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
+    from scipy.ndimage import gaussian_filter
+    sdf_grid = gaussian_filter(sdf_grid, sigma=0.75)
 
     if not (sdf_grid.min() < 0.0 < sdf_grid.max()):
         raise RuntimeError(
@@ -114,6 +116,10 @@ def infer_mesh(
     verts_world = verts_norm * radius + centroid
 
     env_mesh = trimesh.Trimesh(vertices=verts_world, faces=faces, process=True)
+    comps = env_mesh.split(only_watertight=False)
+    if len(comps) > 1:
+        vols = [float(abs(c.volume)) if c.is_watertight else float(abs(c.area) * 1e-3) for c in comps]
+        env_mesh = comps[int(np.argmax(vols))]
     out_ply.parent.mkdir(parents=True, exist_ok=True)
     env_mesh.export(out_ply)
     trait_desc = ", ".join(f"{k}={v}" for k, v in (traits or {}).items() if v != "unknown")

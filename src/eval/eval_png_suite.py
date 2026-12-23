@@ -93,8 +93,20 @@ def render_overview_png(
     palette: str,
 ) -> Path:
     """Render 2x5 multi-angle overview (Lateral, Front, Rear, Dorsal, 3/4) in translucent & solid modes."""
-    b_r = _decimate(bone, 18000)
-    s_r = _decimate(skin, 18000)
+    b_r = _decimate(bone, 18000).copy()
+    s_r = _decimate(skin, 18000).copy()
+
+    # OST-048: Align longest horizontal axis (XY PCA) to Y so Lateral/Front/Rear are consistent across species
+    b_xy = b_r.vertices[:, :2] - b_r.vertices[:, :2].mean(axis=0)
+    evals, evecs = np.linalg.eigh(np.cov(b_xy.T))
+    major_xy = evecs[:, np.argmax(evals)]
+    # Rotate so major_xy maps to (0, 1) (Y-axis)
+    angle = np.arctan2(major_xy[0], major_xy[1])
+    c, s = np.cos(angle), np.sin(angle)
+    rot_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    b_r.vertices = b_r.vertices @ rot_z.T
+    s_r.vertices = s_r.vertices @ rot_z.T
+
     all_v = np.vstack([s_r.vertices, b_r.vertices])
     center = all_v.mean(axis=0)
     span = (all_v.max(axis=0) - all_v.min(axis=0)).max() * 0.48
@@ -300,14 +312,16 @@ def run_ost046_exposure_check(
     return results
 
 
-def prune_floating_islands(mesh: trimesh.Trimesh, min_vol_frac: float = 0.01) -> trimesh.Trimesh:
-    """OST-048: Remove detached floating shards/wisps smaller than min_vol_frac of largest component."""
+def prune_floating_islands(mesh: trimesh.Trimesh, min_vol_frac: float = 0.01, keep_largest_only: bool = True) -> trimesh.Trimesh:
+    """OST-048: Remove detached floating shards/wisps (keep largest component or >= min_vol_frac)."""
     if len(mesh.faces) == 0:
         return mesh
     comps = mesh.split(only_watertight=False)
     if len(comps) <= 1:
         return mesh
     vols = [float(abs(c.volume)) if c.is_watertight else float(abs(c.area) * 1e-3) for c in comps]
+    if keep_largest_only:
+        return comps[int(np.argmax(vols))]
     max_v = max(vols)
     kept = [c for c, v in zip(comps, vols) if v >= max_v * min_vol_frac]
     if not kept:

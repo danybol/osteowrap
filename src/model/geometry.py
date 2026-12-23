@@ -111,8 +111,8 @@ def _safe_cdist(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-8) -> torch.Te
 def compute_bridged_sdf_rms(
     bone_xyz_rms: torch.Tensor,
     query_xyz_rms: torch.Tensor,
-    grid_res: int = 48,
-    close_iters: int = 1,
+    grid_res: int = 80,
+    close_iters: int = 2,
     extent: float = 2.6,
 ) -> torch.Tensor:
     """Fast GPU-native morphological-close bridged bone SDF (B, Q, 1) in RMS-normalized space."""
@@ -138,20 +138,23 @@ def compute_bridged_sdf_rms(
     eroded = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
     boundary = (occ > 0.5) & (eroded < 0.5)
 
+    # Light 3D box smoothing on occ for smoother trilinear interior/exterior transition
+    occ_smooth = F.avg_pool3d(occ, kernel_size=3, stride=1, padding=1)
+
     # Sample query occupancy via trilinear grid_sample (note: grid_sample expects (z, y, x) order!)
     q_grid = (query_xyz_rms / extent).clamp(-1.0, 1.0)[..., [2, 1, 0]].view(b, 1, 1, -1, 3)
-    q_occ = F.grid_sample(occ, q_grid, mode="bilinear", padding_mode="zeros", align_corners=True).view(b, -1)
+    q_occ = F.grid_sample(occ_smooth, q_grid, mode="bilinear", padding_mode="zeros", align_corners=True).view(b, -1)
 
     out_dists = []
     step_sz = (2.0 * extent) / (grid_res - 1)
-    tau = 0.02
+    tau = 0.025
     for i in range(b):
         nz = torch.nonzero(boundary[i, 0], as_tuple=False)  # (K, 3)
         if nz.shape[0] == 0:
             dists = _safe_cdist(query_xyz_rms[i], bone_xyz_rms[i])
         else:
-            if nz.shape[0] > 4096:
-                perm = torch.randperm(nz.shape[0], device=device)[:4096]
+            if nz.shape[0] > 6144:
+                perm = torch.randperm(nz.shape[0], device=device)[:6144]
                 nz = nz[perm]
             surf_pts = (nz.to(dtype) * step_sz) - extent
             dists = _safe_cdist(query_xyz_rms[i], surf_pts)
