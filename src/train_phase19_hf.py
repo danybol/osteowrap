@@ -443,6 +443,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--hull-subdiv", type=int, default=5)
     parser.add_argument("--smoke-test", action="store_true")
+    parser.add_argument("--full-pool", action="store_true", help="Train on train+val combined (including Crocodylia/Aves) and save as -final.pt")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
 
@@ -459,6 +460,9 @@ def main() -> None:
     hull_sub = args.hull_subdiv if args.arch == "hull_flow" else 4
     train_ds = Phase19Dataset(ds_dir / "train", augment=True, hull_subdiv=hull_sub, smoke_limit=2 if args.smoke_test else None)
     val_ds = Phase19Dataset(ds_dir / "val", augment=False, hull_subdiv=hull_sub, smoke_limit=1 if args.smoke_test else None)
+    if args.full_pool and not args.smoke_test:
+        train_ds.files = sorted(list((ds_dir / "train").glob("*.npz")) + list((ds_dir / "val").glob("*.npz")))
+        print(f"[full-pool] Combined train+val: {len(train_ds.files)} specimens")
     train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
 
@@ -477,9 +481,9 @@ def main() -> None:
     elapsed = time.time() - t0
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_name = f"{prefix}-smoke.pt" if args.smoke_test else f"{prefix}-mvp.pt"
+    ckpt_name = f"{prefix}-smoke.pt" if args.smoke_test else (f"{prefix}-final.pt" if args.full_pool else f"{prefix}-mvp.pt")
     ckpt_path = out_dir / ckpt_name
-    torch.save({"model_state_dict": model.state_dict(), "arch": args.arch, "best_val": best_val}, ckpt_path)
+    torch.save({"model_state_dict": model.state_dict(), "arch": args.arch, "best_val": best_val, "full_pool": args.full_pool}, ckpt_path)
     print(f"Saved {ckpt_path} | best_val={best_val:.5f} | time={elapsed:.1f}s")
 
     hf_token = os.environ.get("HF_TOKEN")
