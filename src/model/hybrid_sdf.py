@@ -5,6 +5,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from src.data.traits import BODY_REGIONS
 from src.model.cvae_sdf import MultiScaleLocalBoneEncoder
 from src.model.geometry import compute_bridged_sdf_rms, compute_rms_params, normalize_by_rms, smooth_min_cdist
 from src.model.transformer import CrossAttentionBlock
@@ -23,6 +24,7 @@ class HybridHullEikonalSDF(nn.Module):
         num_tokens: int = 512,
         num_freqs: int = 4,
         num_clades: int = 7,
+        num_regions: int = len(BODY_REGIONS),
         z_dim: int = 16,
         min_thickness: float = 0.015,
         max_thickness: float = 0.65,
@@ -36,6 +38,8 @@ class HybridHullEikonalSDF(nn.Module):
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(d_model=d_model, num_anchors=num_tokens)
         self.clade_embed = nn.Embedding(num_clades, d_model)
+        self.region_embed = nn.Embedding(num_regions, d_model)
+        self.scale_prior_proj = nn.Linear(1, d_model)
         self.trait_embeds = nn.ModuleList(
             [
                 nn.Embedding(6, d_model),
@@ -126,6 +130,8 @@ class HybridHullEikonalSDF(nn.Module):
         trait_ids: torch.Tensor | None = None,
         skin_pts: torch.Tensor | None = None,
         sample_z: bool = True,
+        body_region_ids: torch.Tensor | None = None,
+        scan_scale_prior: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         b = bone_xyz_norm.shape[0]
         device = bone_xyz_norm.device
@@ -139,6 +145,14 @@ class HybridHullEikonalSDF(nn.Module):
         if clade_ids is None:
             clade_ids = torch.zeros(b, dtype=torch.long, device=device)
         c_tok = self.clade_embed(clade_ids)
+
+        if body_region_ids is None:
+            body_region_ids = torch.zeros(b, dtype=torch.long, device=device)
+        r_tok = self.region_embed(body_region_ids).unsqueeze(1)
+
+        if scan_scale_prior is None:
+            scan_scale_prior = torch.ones((b, 1), dtype=bone_xyz_norm.dtype, device=device)
+        sc_tok = self.scale_prior_proj(torch.log(scan_scale_prior.clamp(min=1e-3)).view(b, 1)).unsqueeze(1)
 
         if trait_ids is None:
             trait_ids = torch.zeros((b, 5), dtype=torch.long, device=device)
@@ -159,7 +173,7 @@ class HybridHullEikonalSDF(nn.Module):
             z = self._reparameterize(prior_mu, prior_logvar, deterministic=not sample_z)
 
         z_tok = self.z_proj(z).unsqueeze(1)
-        tokens = self.encoder(torch.cat([z_tok, c_tok.unsqueeze(1), t_toks, b_tok], dim=1))
+        tokens = self.encoder(torch.cat([z_tok, c_tok.unsqueeze(1), r_tok, sc_tok, t_toks, b_tok], dim=1))
         return {
             "centroid": centroid,
             "rms": rms,
@@ -228,6 +242,8 @@ class HybridHullEikonalSDF(nn.Module):
         sample_z: bool = False,
         return_stats: bool = False,
         protrusion_mask: torch.Tensor | None = None,
+        body_region_ids: torch.Tensor | None = None,
+        scan_scale_prior: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         ctx = self.encode_context(
             bone_xyz_norm,
@@ -235,6 +251,8 @@ class HybridHullEikonalSDF(nn.Module):
             trait_ids=trait_ids,
             skin_pts=skin_pts,
             sample_z=sample_z,
+            body_region_ids=body_region_ids,
+            scan_scale_prior=scan_scale_prior,
         )
         pred_sdf = self.decode_queries(ctx, query_xyz, protrusion_mask=protrusion_mask)
         if return_stats:

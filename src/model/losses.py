@@ -11,13 +11,17 @@ def clamped_sdf_loss(
     target_sdf: torch.Tensor,
     clamp_val: float = 0.2,
     under_weight: float = 1.0,
+    loss_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Surface-weighted Smooth L1 loss with optional asymmetric penalty for under-predicting inside GT flesh."""
+    """Surface-weighted Smooth L1 loss with optional asymmetric penalty and crop-boundary masking."""
     per_pt = F.smooth_l1_loss(pred_sdf, target_sdf, beta=0.05, reduction="none")
     weights = torch.where(target_sdf.abs() <= clamp_val, 1.0, 0.2)
     if under_weight != 1.0:
         under_mask = (target_sdf < 0.0) & (pred_sdf > target_sdf)
         weights = torch.where(under_mask, weights * under_weight, weights)
+    if loss_mask is not None:
+        m = loss_mask.to(per_pt.dtype)
+        return (per_pt * weights * m).sum() / m.sum().clamp(min=1.0)
     return (per_pt * weights).mean()
 
 
@@ -36,8 +40,12 @@ def chamfer_distance(pts_a: torch.Tensor, pts_b: torch.Tensor) -> torch.Tensor:
     return (d_ab + d_ba).mean()
 
 
-def eikonal_loss(pred_sdf: torch.Tensor, query_pts: torch.Tensor) -> torch.Tensor:
-    """Eikonal regularization: E[(||∇_x f(x)||_2 - 1)^2] with respect to query_pts."""
+def eikonal_loss(
+    pred_sdf: torch.Tensor,
+    query_pts: torch.Tensor,
+    loss_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Eikonal regularization: E[(||∇_x f(x)||_2 - 1)^2] with optional crop-boundary masking."""
     grads = torch.autograd.grad(
         outputs=pred_sdf.sum(),
         inputs=query_pts,
@@ -46,7 +54,11 @@ def eikonal_loss(pred_sdf: torch.Tensor, query_pts: torch.Tensor) -> torch.Tenso
         only_inputs=True,
     )[0]
     grad_norm = torch.sqrt((grads**2).sum(dim=-1) + 1e-8)
-    return ((grad_norm - 1.0) ** 2).mean()
+    sq_err = (grad_norm - 1.0) ** 2
+    if loss_mask is not None:
+        m = loss_mask.to(sq_err.dtype)
+        return (sq_err * m).sum() / m.sum().clamp(min=1.0)
+    return sq_err.mean()
 
 
 def kl_divergence_gaussians(

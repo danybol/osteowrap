@@ -11,6 +11,96 @@ import numpy as np
 import trimesh
 import yaml
 
+from src.data.traits import REGION_TO_ID
+
+
+def compute_crop_boundary_mask(
+    query_pts: np.ndarray,
+    bone_pts: np.ndarray,
+    body_region: str = "full_body",
+    margin: float = 0.05,
+) -> np.ndarray:
+    """Flag query points within `margin` of a partial scan's cut-plane bounding box (OST-034)."""
+    if body_region in ("full_body", "unknown"):
+        return np.zeros(len(query_pts), dtype=bool)
+    b_min = bone_pts.min(axis=0)
+    b_max = bone_pts.max(axis=0)
+    near_lo = np.any(np.abs(query_pts - b_min[None, :]) <= margin, axis=1)
+    near_hi = np.any(np.abs(query_pts - b_max[None, :]) <= margin, axis=1)
+    return (near_lo | near_hi).astype(bool)
+
+
+def synthetic_crop_specimen(
+    bone_pts: np.ndarray,
+    bone_nrm: np.ndarray,
+    query_pts: np.ndarray,
+    query_sdf: np.ndarray,
+    rng: np.random.Generator | None = None,
+    margin: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, float]:
+    """Synthetically slice a full-body specimen along its PCA primary axis into a regional crop (OST-034)."""
+    rng = rng or np.random.default_rng()
+    centered = bone_pts - bone_pts.mean(axis=0)
+    cov = np.cov(centered.T)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    pc1 = eigvecs[:, int(np.argmax(eigvals))]
+
+    proj_b = bone_pts @ pc1
+    proj_q = query_pts @ pc1
+    p_min, p_max = float(proj_b.min()), float(proj_b.max())
+    span = max(p_max - p_min, 1e-4)
+
+    region_choice = str(rng.choice(["head_neck", "thorax_pelvis", "tail"]))
+    if region_choice == "head_neck":
+        lo, hi = p_min, p_min + 0.38 * span
+    elif region_choice == "tail":
+        lo, hi = p_max - 0.38 * span, p_max
+    else:
+        lo, hi = p_min + 0.25 * span, p_max - 0.25 * span
+
+    b_mask = (proj_b >= lo) & (proj_b <= hi)
+    q_mask = (proj_q >= lo) & (proj_q <= hi)
+    if b_mask.sum() < 64 or q_mask.sum() < 64:
+        return (
+            bone_pts,
+            bone_nrm,
+            query_pts,
+            query_sdf,
+            np.zeros(len(query_pts), dtype=bool),
+            "full_body",
+            1.0,
+        )
+
+    b_sub_pts = bone_pts[b_mask]
+    b_sub_nrm = bone_nrm[b_mask]
+    sel_b = rng.choice(len(b_sub_pts), size=len(bone_pts), replace=len(b_sub_pts) < len(bone_pts))
+    b_out_pts = b_sub_pts[sel_b]
+    b_out_nrm = b_sub_nrm[sel_b]
+
+    q_sub_pts = query_pts[q_mask]
+    q_sub_sdf = query_sdf[q_mask]
+    sel_q = rng.choice(len(q_sub_pts), size=len(query_pts), replace=len(q_sub_pts) < len(query_pts))
+    q_out_pts = q_sub_pts[sel_q]
+    q_out_sdf = q_sub_sdf[sel_q]
+
+    # Local patch-scale normalization & cut-plane boundary mask
+    full_rms = max(float(np.sqrt((centered**2).sum(axis=1).mean())), 1e-4)
+    crop_c = b_out_pts.mean(axis=0)
+    crop_rms = max(float(np.sqrt(((b_out_pts - crop_c) ** 2).sum(axis=1).mean())), 1e-4)
+    scan_scale_prior = float(crop_rms / full_rms)
+
+    proj_q_out = q_out_pts @ pc1
+    is_crop_bnd = (np.abs(proj_q_out - lo) <= margin) | (np.abs(proj_q_out - hi) <= margin)
+    return (
+        b_out_pts.astype(np.float32),
+        b_out_nrm.astype(np.float32),
+        q_out_pts.astype(np.float32),
+        q_out_sdf.astype(np.float32),
+        is_crop_bnd.astype(bool),
+        region_choice,
+        scan_scale_prior,
+    )
+
 
 def normalize_pair(
     bone_mesh: trimesh.Trimesh,
@@ -36,6 +126,8 @@ def sample_specimen_npz(
     n_bone: int = 4096,
     n_query: int = 16384,
     rng: np.random.Generator | None = None,
+    body_region: str = "full_body",
+    scan_scale_prior: float = 1.0,
 ) -> dict[str, np.ndarray]:
     rng = rng or np.random.default_rng(42)
 
@@ -95,6 +187,9 @@ def sample_specimen_npz(
         gt_mean_thick = 0.0
     is_dehydrated = bool(0.0 < gt_mean_thick <= 0.038)
 
+    is_crop_bnd = compute_crop_boundary_mask(query_pts, b_pts, body_region=body_region)
+    region_id = REGION_TO_ID.get(body_region.lower(), 0)
+
     return {
         "bone_points": b_pts.astype(np.float32),
         "bone_normals": b_norms.astype(np.float32),
@@ -103,6 +198,9 @@ def sample_specimen_npz(
         "query_occ": query_occ,
         "gt_mean_thick": np.array(gt_mean_thick, dtype=np.float32),
         "is_dehydrated": np.array(is_dehydrated, dtype=bool),
+        "body_region_id": np.array(region_id, dtype=np.int64),
+        "scan_scale_prior": np.array(scan_scale_prior, dtype=np.float32),
+        "is_crop_boundary": is_crop_bnd,
     }
 
 
@@ -242,15 +340,19 @@ def main() -> None:
             manifest[split].append(spec_dir.name)
             print(f"[{split}] {spec_dir.name} (cached)")
             continue
+        meta = _read_specimen_meta(raw_dir, spec_dir.name)
+        body_region = str(meta.get("body_region", "full_body")).strip().lower()
         bone_mesh = trimesh.load(spec_dir / "bone.ply", force="mesh")
         skin_mesh = trimesh.load(spec_dir / "skin.ply", force="mesh")
-        b_norm, s_norm, _, _ = normalize_pair(bone_mesh, skin_mesh)
+        b_norm, s_norm, _, radius = normalize_pair(bone_mesh, skin_mesh)
         arrays = sample_specimen_npz(
             b_norm,
             s_norm,
             n_bone=dcfg["bone_points"],
             n_query=dcfg["query_points"],
             rng=rng,
+            body_region=body_region,
+            scan_scale_prior=float(meta.get("scan_scale_prior", 1.0)),
         )
         is_deh = bool(arrays["is_dehydrated"])
         if is_deh:

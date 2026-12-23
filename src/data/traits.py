@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 from typing import Any
 
+BODY_REGIONS = ("unknown", "full_body", "head_neck", "thorax_pelvis", "forelimb", "hindlimb", "tail")
+REGION_TO_ID: dict[str, int] = {r: i for i, r in enumerate(BODY_REGIONS)}
+
 TRAIT_VOCAB: dict[str, dict[str, int]] = {
     "habitat": {
         "unknown": 0, "terrestrial": 1, "aquatic": 2,
