@@ -120,6 +120,31 @@ def normalize_pair(
     return b_norm, s_norm, centroid.astype(np.float32), radius
 
 
+def compute_is_exposed_labels(
+    all_bone_dists: np.ndarray,
+    query_sdf: np.ndarray,
+    query_density: np.ndarray | None = None,
+) -> np.ndarray:
+    """Label exposed hard-tissue structures (teeth, tusks, beaks, claws) at the skin surface (OST-074).
+
+    Requires query points to lie on/near the skin boundary (`-0.012 <= query_sdf <= 0.010` for
+    geometric exposure) rather than unboundedly outside the skin in open air, and uses an adaptive
+    high-density quantile threshold (`[0.50, 0.62]`) when CT density is available.
+    """
+    geom_exposed = (all_bone_dists <= 0.020) & (query_sdf >= -0.012) & (query_sdf <= 0.010)
+    if query_density is None:
+        return geom_exposed.astype(bool)
+
+    q_dens = np.clip(query_density.astype(np.float32), 0.0, 1.0)
+    nz = q_dens[q_dens > 0.05]
+    if len(nz) > 50:
+        d_thr = min(0.62, max(0.50, float(np.quantile(nz, 0.92))))
+    else:
+        d_thr = 0.58
+    dens_exposed = (q_dens >= d_thr) & (query_sdf >= -0.020) & (query_sdf <= 0.012)
+    return (geom_exposed | dens_exposed).astype(bool)
+
+
 def sample_specimen_npz(
     bone_mesh: trimesh.Trimesh,
     skin_mesh: trimesh.Trimesh,
@@ -194,9 +219,7 @@ def sample_specimen_npz(
         gt_mean_thick = 0.0
     is_dehydrated = bool(0.0 < gt_mean_thick <= 0.038)
 
-    # Geometric is_exposed supervision: near bone surface AND near/outside skin surface
-    geom_exposed = (all_bone_dists <= 0.025) & (query_sdf >= -0.015)
-
+    # Geometric + density-aware is_exposed supervision (OST-039, OST-074)
     has_density_gt = query_density is not None
     if has_density_gt:
         q_dens = np.clip(query_density.astype(np.float32), 0.0, 1.0)
@@ -204,11 +227,15 @@ def sample_specimen_npz(
         q_mat[(q_dens >= 0.08) & (q_dens < 0.42)] = 1  # soft_tissue
         q_mat[(q_dens >= 0.42) & (q_dens < 0.80)] = 2  # bone
         q_mat[q_dens >= 0.80] = 3  # enamel_ivory
-        q_exp = geom_exposed | ((q_dens >= 0.72) & (query_sdf >= -0.025))
     else:
         q_dens = np.zeros(len(query_pts), dtype=np.float32)
         q_mat = np.zeros(len(query_pts), dtype=np.int64)
-        q_exp = geom_exposed
+
+    q_exp = compute_is_exposed_labels(
+        all_bone_dists,
+        query_sdf,
+        query_density=q_dens if has_density_gt else None,
+    )
 
     is_crop_bnd = compute_crop_boundary_mask(query_pts, b_pts, body_region=body_region)
     region_id = REGION_TO_ID.get(body_region.lower(), 0)

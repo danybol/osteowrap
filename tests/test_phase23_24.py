@@ -75,3 +75,23 @@ def test_hybrid_density_material_and_preservation_scale_tokens() -> None:
     assert ctx["pred_density"].shape == (2, 16)
     assert ctx["pred_material_logits"].shape == (2, 16, 4)
     assert ctx["pred_exposed_logits"].shape == (2, 16)
+
+
+def test_ost074_compute_is_exposed_labels() -> None:
+    from src.data.build_dataset import compute_is_exposed_labels
+
+    bone_d = np.array([0.005, 0.005, 0.005, 0.050, 0.005], dtype=np.float32)
+    sdf = np.array([0.002, 0.030, -0.050, -0.005, -0.005], dtype=np.float32)
+    # 0: on surface & near bone -> exposed
+    # 1: far outside skin in air (sdf=0.030) -> NOT exposed
+    # 2: deep inside flesh (sdf=-0.050) -> NOT exposed
+    # 3: near surface but far from bone -> NOT exposed geometrically
+    # 4: on surface & near bone -> exposed
+    exp_geom = compute_is_exposed_labels(bone_d, sdf, query_density=None)
+    assert exp_geom.tolist() == [True, False, False, False, True]
+
+    # Density-assisted exposure should catch enamel/keratin (~0.60 < 0.72) near surface, not far in air
+    dens = np.array([0.20, 0.65, 0.65, 0.60, 0.20], dtype=np.float32)
+    exp_dens = compute_is_exposed_labels(bone_d, sdf, query_density=dens)
+    assert exp_dens.tolist() == [True, False, False, True, True]
+
