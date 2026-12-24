@@ -123,6 +123,7 @@ class CoarseToFineShellNet(nn.Module):
         has_physical_scale: torch.Tensor | None = None,
         hull_verts_world: torch.Tensor | None = None,
         hull_faces: torch.Tensor | None = None,
+        sample_z: bool = False,
     ) -> dict[str, torch.Tensor]:
         b = bone_xyz_norm.shape[0]
         device = bone_xyz_norm.device

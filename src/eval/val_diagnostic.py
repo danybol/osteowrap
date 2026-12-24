@@ -28,6 +28,7 @@ import matplotlib
 matplotlib.use("Agg")
 from matplotlib.backends.backend_pdf import PdfPages
 import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 import numpy as np
 from scipy.ndimage import binary_fill_holes, gaussian_filter
 from scipy.spatial import cKDTree
@@ -43,6 +44,8 @@ from src.eval.qa_suite import (
     check_z_banding,
 )
 from src.model.hybrid_sdf import HybridHullEikonalSDF
+from src.model.losses import chamfer_distance
+from src.model.shell_sdf import CoarseToFineShellNet
 
 
 def _classify_anatomical_regions(b_pts: np.ndarray, q_pts: np.ndarray) -> dict[str, np.ndarray]:
@@ -104,7 +107,11 @@ def run_val_diagnostic(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     state = torch.load(ckpt_path, map_location=device)
     model_kwargs = state.get("model_kwargs", {})
-    model = HybridHullEikonalSDF(**model_kwargs).to(device)
+    arch = state.get("arch", "hybrid_sdf")
+    if arch == "shell_sdf":
+        model: torch.nn.Module = CoarseToFineShellNet(**model_kwargs).to(device)
+    else:
+        model = HybridHullEikonalSDF(**model_kwargs).to(device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
 
@@ -112,6 +119,7 @@ def run_val_diagnostic(
     gt_metrics: list[dict[str, float]] = []
     pred_raw_metrics: list[dict[str, float]] = []
     pred_taubin_metrics: list[dict[str, float]] = []
+    visual_samples: list[dict[str, Any]] = []
 
     region_signed_err: dict[str, list[float]] = {k: [] for k in ("skull_ant", "ribcage_mid", "pelvis", "tail_post", "distal_limbs")}
     region_mid_fn: dict[str, list[float]] = {k: [] for k in region_signed_err}
@@ -139,8 +147,7 @@ def run_val_diagnostic(
 
         bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1)).unsqueeze(0).to(device)
         with torch.no_grad():
-            ctx = model.encode_context(
-                bone_in,
+            enc_kwargs: dict[str, Any] = dict(
                 clade_ids=torch.tensor([clade_id], dtype=torch.long, device=device),
                 trait_ids=torch.tensor([trait_ids], dtype=torch.long, device=device),
                 body_region_ids=torch.tensor([region_id], dtype=torch.long, device=device),
@@ -148,8 +155,10 @@ def run_val_diagnostic(
                 preservation_state_ids=torch.tensor([pres_id], dtype=torch.long, device=device),
                 log_physical_scale=torch.tensor([log_phys_scale], dtype=torch.float32, device=device),
                 has_physical_scale=torch.tensor([has_phys_scale], dtype=torch.bool, device=device),
-                sample_z=False,
             )
+            if arch == "hybrid_sdf":
+                enc_kwargs["sample_z"] = False
+            ctx = model.encode_context(bone_in, **enc_kwargs)
             pred_q_sdf_chunks = []
             pred_exp_chunks = []
             for i in range(0, len(q_pts), 16384):
@@ -227,12 +236,33 @@ def run_val_diagnostic(
 
             pr_m = _extract_m(pred_raw)
             pt_m = _extract_m(pred_taub)
+            cd_val = None
+            gt_mask = np.abs(q_sdf) < 0.045
+            if np.sum(gt_mask) >= 50 and len(pred_taub.vertices) >= 10:
+                gt_surf = torch.from_numpy(q_pts[gt_mask]).to(device)
+                pred_surf = torch.from_numpy(pred_taub.sample(min(2048, len(pred_taub.vertices))).astype(np.float32)).to(device)
+                if len(gt_surf) > 2048:
+                    gt_surf = gt_surf[torch.randperm(len(gt_surf), device=device)[:2048]]
+                cd_val = round(float(chamfer_distance(pred_surf.unsqueeze(0), gt_surf.unsqueeze(0)).item()), 5)
+            pt_m["chamfer"] = cd_val if cd_val is not None else float("nan")
             pred_raw_metrics.append(pr_m)
             pred_taubin_metrics.append(pt_m)
             gt_m = _extract_m(gt_mesh) if gt_mesh is not None else None
             if gt_m is not None:
                 gt_metrics.append(gt_m)
             per_specimen[fpath.stem] = {"gt": gt_m, "pred_raw": pr_m, "pred_taubin12": pt_m}
+            if len(visual_samples) < 6 and gt_mesh is not None:
+                visual_samples.append(
+                    {
+                        "name": fpath.stem,
+                        "b_pts": b_pts,
+                        "gt_mesh": gt_mesh,
+                        "pred_mesh": pred_taub,
+                        "chamfer": cd_val,
+                        "torso_fill": pt_m["torso_hull_fill"],
+                        "watertight": bool(pred_taub.is_watertight),
+                    }
+                )
 
     def _agg(lst: list[dict[str, float]]) -> dict[str, float]:
         if not lst:
@@ -356,6 +386,52 @@ def run_val_diagnostic(
         pdf.savefig(fig, facecolor="#0f172a")
         plt.close(fig)
 
+        if visual_samples:
+            n_vis = len(visual_samples)
+            fig_v = plt.figure(figsize=(14, 3.6 * n_vis), facecolor="#0f172a")
+            light = np.array([0.4, 0.5, 0.77], dtype=np.float32)
+            light /= np.linalg.norm(light)
+            for row_i, vs in enumerate(visual_samples):
+                b_p = vs["b_pts"]
+                center = b_p.mean(axis=0)
+                span = max(float((b_p.max(axis=0) - b_p.min(axis=0)).max()) * 0.65, 0.5)
+                for col_i, (mesh, col_title, skin_rgb) in enumerate(
+                    [
+                        (vs["gt_mesh"], f"{vs['name']} — GT Skin", (0.35, 0.82, 0.55)),
+                        (
+                            vs["pred_mesh"],
+                            f"{vs['name']} — Pred (CD={vs['chamfer']}, Fill={vs['torso_fill']:.2f}, WT={vs['watertight']})",
+                            (0.35, 0.68, 0.95),
+                        ),
+                    ]
+                ):
+                    ax = fig_v.add_subplot(n_vis, 2, row_i * 2 + col_i + 1, projection="3d", facecolor="#0f172a")
+                    ax.scatter(b_p[::4, 0], b_p[::4, 1], b_p[::4, 2], s=1.0, c="#e2d6b5", alpha=0.55)
+                    m_dec = mesh
+                    if len(m_dec.faces) > 8000:
+                        idx = np.random.default_rng(0).choice(len(m_dec.faces), 8000, replace=False)
+                        m_dec = m_dec.submesh([idx], append=True, repair=False)
+                    if len(m_dec.faces) > 0:
+                        shade = np.clip(0.35 + 0.65 * np.abs(m_dec.face_normals @ light), 0.2, 1.0)
+                        cols = np.stack(
+                            [skin_rgb[0] * shade, skin_rgb[1] * shade, skin_rgb[2] * shade, np.full(len(shade), 0.42)],
+                            axis=1,
+                        )
+                        ax.add_collection3d(Poly3DCollection(m_dec.vertices[m_dec.faces], facecolors=cols, linewidths=0.0, edgecolor="none"))
+                    ax.set_xlim(center[0] - span, center[0] + span)
+                    ax.set_ylim(center[1] - span, center[1] + span)
+                    ax.set_zlim(center[2] - span, center[2] + span)
+                    ax.view_init(elev=18, azim=-45)
+                    ax.set_box_aspect([1, 1, 1])
+                    ax.set_axis_off()
+                    ax.set_title(col_title, color="#f8fafc", fontsize=9.5, pad=3)
+            fig_v.suptitle(f"Held-Out Extant Validation: GT vs Predicted ({ckpt_path.name})", color="#f8fafc", fontsize=14, fontweight="bold")
+            plt.tight_layout(rect=[0, 0, 1, 0.97])
+            val_png = out_dir / "val_pred_vs_real.png"
+            fig_v.savefig(val_png, dpi=150, facecolor="#0f172a")
+            pdf.savefig(fig_v, facecolor="#0f172a")
+            plt.close(fig_v)
+
     print("\n".join(md))
     return summary
 
@@ -366,6 +442,7 @@ def main() -> None:
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/val_diagnostic"))
+    parser.add_argument("--hf-subpath", default="eval_outputs/val_diagnostic")
     parser.add_argument("--grid-res", type=int, default=96)
     args = parser.parse_args()
 
@@ -376,8 +453,8 @@ def main() -> None:
 
     if token:
         api = HfApi(token=token)
-        api.upload_folder(folder_path=str(args.out_dir), path_in_repo="eval_outputs/val_diagnostic", repo_id=args.hf_repo)
-        print(f"Uploaded eval_outputs/val_diagnostic to hf://{args.hf_repo}")
+        api.upload_folder(folder_path=str(args.out_dir), path_in_repo=args.hf_subpath, repo_id=args.hf_repo)
+        print(f"Uploaded {args.hf_subpath} to hf://{args.hf_repo}")
 
 
 if __name__ == "__main__":
