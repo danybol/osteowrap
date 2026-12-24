@@ -130,9 +130,14 @@ def main() -> None:
     ds_dir = Path(snapshot_download("Danybol2/osteowrap-dataset-full", repo_type="dataset", allow_patterns=["fossils/*", "val/000881955.npz", "val/000536247.npz", "val/000529382.npz"], token=token))
 
     st = torch.load(ckpt, map_location=device)
-    model = HybridHullEikonalSDF(**st.get("model_kwargs", {})).to(device).eval()
+    model = HybridHullEikonalSDF(**st.get("model_kwargs", {})).to(device)
+    model.load_state_dict(st["model_state_dict"])
+    model.eval()
     est = torch.load(exp_ckpt, map_location=device)
-    exp_model = StandaloneBoneExposureNet(**est.get("model_kwargs", {"d_model": 128})).to(device).eval()
+    exp_model = StandaloneBoneExposureNet(**est.get("model_kwargs", {"d_model": 128})).to(device)
+    exp_model.load_state_dict(est["model_state_dict"])
+    exp_model.prox_sigma = 0.09
+    exp_model.eval()
 
     pres_id = torch.tensor([PRESERVATION_STATES.index("fresh_live")], dtype=torch.long, device=device)
     reg_id = torch.tensor([REGION_TO_ID["full_body"]], dtype=torch.long, device=device)
