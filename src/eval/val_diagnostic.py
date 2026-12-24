@@ -436,20 +436,294 @@ def run_val_diagnostic(
     return summary
 
 
+def compute_3d_scorecard(
+    gt_mesh: trimesh.Trimesh | None,
+    pred_mesh: trimesh.Trimesh | None,
+    b_pts: np.ndarray,
+    q_pts: np.ndarray,
+    q_sdf: np.ndarray,
+    b_exp_mask: np.ndarray,
+) -> dict[str, float]:
+    """OST-094: Compute 3D IoU/Dice, Vol Ratio, F-Score@0.01/0.02, HD95, Normal Consistency, Thickness Ratio, Containment."""
+    if gt_mesh is None or pred_mesh is None or len(pred_mesh.faces) < 4 or len(gt_mesh.faces) < 4:
+        return {k: 0.0 for k in ("iou_3d", "dice_3d", "vol_ratio", "f1_01", "prec_01", "rec_01", "f1_02", "prec_02", "rec_02", "hd95", "normal_consistency", "thick_ratio_non_exp", "thick_ratio_exp", "bone_containment")}
+
+    # 1. 3D IoU / Dice on query points
+    gt_occ = q_sdf <= 0.0
+    if pred_mesh.is_watertight:
+        pred_occ = pred_mesh.contains(q_pts)
+    else:
+        p_surf_tmp, _ = trimesh.sample.sample_surface(pred_mesh, 8000)
+        pred_occ = cKDTree(p_surf_tmp).query(q_pts, k=1)[0] <= 0.02
+    inter = float(np.sum(gt_occ & pred_occ))
+    union = float(np.sum(gt_occ | pred_occ))
+    iou_3d = inter / max(union, 1.0)
+    dice_3d = (2.0 * inter) / max(float(np.sum(gt_occ) + np.sum(pred_occ)), 1.0)
+
+    # 2. Signed Volume Ratio
+    gt_vol = float(abs(gt_mesh.volume))
+    pred_vol = float(abs(pred_mesh.volume))
+    vol_ratio = pred_vol / max(gt_vol, 1e-8)
+
+    # 3. Surface F-Score @ 0.01, 0.02 + 4. HD95 + 5. Normal Consistency
+    g_pts, g_fidx = trimesh.sample.sample_surface(gt_mesh, 8000)
+    p_pts, p_fidx = trimesh.sample.sample_surface(pred_mesh, 8000)
+    g_nrm = np.nan_to_num(gt_mesh.face_normals[g_fidx], nan=0.0)
+    p_nrm = np.nan_to_num(pred_mesh.face_normals[p_fidx], nan=0.0)
+
+    d_p2g, idx_p2g = cKDTree(g_pts).query(p_pts, k=1)
+    d_g2p, _ = cKDTree(p_pts).query(g_pts, k=1)
+
+    def _fscore(tau: float) -> tuple[float, float, float]:
+        prec = float(np.mean(d_p2g <= tau))
+        rec = float(np.mean(d_g2p <= tau))
+        f1 = (2.0 * prec * rec) / max(prec + rec, 1e-8)
+        return prec, rec, f1
+
+    p01, r01, f01 = _fscore(0.01)
+    p02, r02, f02 = _fscore(0.02)
+    hd95 = float(max(np.quantile(d_p2g, 0.95), np.quantile(d_g2p, 0.95)))
+    nc = float(np.mean(np.abs(np.sum(p_nrm * g_nrm[idx_p2g], axis=-1))))
+
+    # 6. Thickness Calibration Ratio (non-exposed vs exposed)
+    gd_b = cKDTree(g_pts).query(b_pts, k=1)[0]
+    pd_b = cKDTree(p_pts).query(b_pts, k=1)[0]
+    non_m = ~b_exp_mask if np.any(~b_exp_mask) else np.ones(len(b_pts), dtype=bool)
+    exp_m = b_exp_mask if np.any(b_exp_mask) else np.ones(len(b_pts), dtype=bool)
+    tr_non = float(np.median(pd_b[non_m])) / max(float(np.median(gd_b[non_m])), 1e-5)
+    tr_exp = float(np.median(pd_b[exp_m])) / max(float(np.median(gd_b[exp_m])), 1e-5)
+
+    # 7. Non-exposed Bone Containment Rate
+    b_non = b_pts[non_m]
+    if pred_mesh.is_watertight and len(b_non) > 0:
+        cont = float(np.mean(pred_mesh.contains(b_non)))
+    else:
+        cont = 0.0
+
+    return {
+        "iou_3d": round(iou_3d, 4),
+        "dice_3d": round(dice_3d, 4),
+        "vol_ratio": round(vol_ratio, 3),
+        "f1_01": round(f01, 4),
+        "prec_01": round(p01, 4),
+        "rec_01": round(r01, 4),
+        "f1_02": round(f02, 4),
+        "prec_02": round(p02, 4),
+        "rec_02": round(r02, 4),
+        "hd95": round(hd95, 4),
+        "normal_consistency": round(nc, 4),
+        "thick_ratio_non_exp": round(tr_non, 3),
+        "thick_ratio_exp": round(tr_exp, 3),
+        "bone_containment": round(cont, 4),
+    }
+
+
+def run_scorecard_vs_baselines(
+    ckpt_path: Path,
+    val_dir: Path,
+    train_dir: Path,
+    out_dir: Path,
+    grid_res: int = 96,
+) -> dict[str, Any]:
+    """OST-094: Head-to-head 3D scorecard comparing Neural SDF vs Constant Dilation vs Raw bridged_sdf+Taubin12."""
+    from src.model.geometry import compute_bridged_sdf_rms, normalize_by_rms, precompute_bridged_volume_rms
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    state = torch.load(ckpt_path, map_location=device)
+    model = HybridHullEikonalSDF(**state.get("model_kwargs", {})).to(device)
+    model.load_state_dict(state["model_state_dict"])
+    model.eval()
+
+    # Tune constant dilation radius to training median thickness
+    train_meds = []
+    for tf in sorted(train_dir.glob("*.npz"))[:20]:
+        with np.load(tf) as d:
+            bp = d["bone_points"].astype(np.float32)
+            qp = d["query_points"].astype(np.float32)
+            qs = d["query_sdf"].astype(np.float32)
+        surf = qp[np.abs(qs) <= 0.03]
+        if len(surf) >= 50:
+            train_meds.append(float(np.median(cKDTree(surf).query(bp, k=1)[0])))
+    const_d = float(np.median(train_meds)) if train_meds else 0.025
+    print(f"[OST-094] Tuned constant dilation radius from train split: d_med = {const_d:.4f}")
+
+    methods = ("const_dilate", "bridged_taub12", "neural_taub12")
+    agg: dict[str, list[dict[str, float]]] = {m: [] for m in methods}
+    per_spec: dict[str, dict[str, Any]] = {}
+    vis_ids = {"000881955", "000882119", "000883695", "000536247", "000529382", "zenodo_4968134_NNC5"}
+    vis_rows: list[dict[str, Any]] = []
+
+    def _grid_mc(g: np.ndarray, gmin: np.ndarray, step: float, sigma: float = 0.0, taub: int = 0) -> trimesh.Trimesh | None:
+        if sigma > 0.0:
+            g = gaussian_filter(g, sigma=sigma)
+        ins = g <= 0.0
+        hol = binary_fill_holes(ins) & (~ins)
+        if np.any(hol):
+            g = np.where(hol, -np.maximum(np.abs(g), 0.01), g)
+        if not (g.min() < 0.0 < g.max()):
+            return None
+        pv = float(max(g.max(), 0.05))
+        v, f, _, _ = marching_cubes(np.pad(g, 1, mode="constant", constant_values=pv), level=0.0)
+        v = (v - 1.0) * step + gmin.astype(np.float32)
+        m = trimesh.Trimesh(vertices=v, faces=f, process=True)
+        if taub > 0 and len(m.faces) > 4:
+            trimesh.smoothing.filter_taubin(m, lamb=0.5, nu=-0.53, iterations=taub)
+        return m
+
+    for fpath in sorted(val_dir.glob("*.npz")):
+        sid = fpath.stem
+        with np.load(fpath) as d:
+            b_pts = d["bone_points"].astype(np.float32)
+            b_nrm = d["bone_normals"].astype(np.float32)
+            q_pts = d["query_points"].astype(np.float32)
+            q_sdf = d["query_sdf"].astype(np.float32)
+            clade_id = int(d["clade_id"]) if "clade_id" in d else 0
+            trait_ids = d["trait_ids"].astype(np.int64) if "trait_ids" in d else np.zeros(5, dtype=np.int64)
+            region_id = int(d["body_region_id"]) if "body_region_id" in d else REGION_TO_ID["full_body"]
+            scale_prior = float(d["scan_scale_prior"]) if "scan_scale_prior" in d else 1.0
+            pres_id = int(d["preservation_state_id"]) if "preservation_state_id" in d else 0
+            log_phys_scale = float(d["log_physical_scale"]) if "log_physical_scale" in d else 0.0
+            has_phys_scale = bool(d["has_physical_scale"]) if "has_physical_scale" in d else False
+            q_exp = d["query_is_exposed"].astype(bool) if "query_is_exposed" in d else np.zeros(len(q_pts), dtype=bool)
+
+        exp_q = q_pts[q_exp]
+        b_exp_mask = (cKDTree(exp_q).query(b_pts, k=1)[0] <= 0.025) if len(exp_q) > 0 else np.zeros(len(b_pts), dtype=bool)
+        gt_mesh = _reconstruct_gt_mesh_from_sdf(q_pts, q_sdf, grid_res=72)
+
+        b_center = 0.5 * (b_pts.min(axis=0) + b_pts.max(axis=0))
+        half_span = float((b_pts.max(axis=0) - b_pts.min(axis=0)).max()) * 0.5 + 0.45
+        gx = np.linspace(b_center[0] - half_span, b_center[0] + half_span, grid_res, dtype=np.float32)
+        gy = np.linspace(b_center[1] - half_span, b_center[1] + half_span, grid_res, dtype=np.float32)
+        gz = np.linspace(b_center[2] - half_span, b_center[2] + half_span, grid_res, dtype=np.float32)
+        xx, yy, zz = np.meshgrid(gx, gy, gz, indexing="ij")
+        gpts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+        step = (2.0 * half_span) / (grid_res - 1)
+        gmin = np.array([gx[0], gy[0], gz[0]], dtype=np.float32)
+
+        # (a) Constant bone dilation
+        g_const = (cKDTree(b_pts).query(gpts, k=1)[0] - const_d).reshape(grid_res, grid_res, grid_res)
+        m_const = _grid_mc(g_const, gmin, step, sigma=0.0, taub=0)
+
+        # (b) & (c) bridged_sdf and neural
+        bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1)).unsqueeze(0).to(device)
+        with torch.no_grad():
+            ctx = model.encode_context(
+                bone_in,
+                clade_ids=torch.tensor([clade_id], dtype=torch.long, device=device),
+                trait_ids=torch.tensor([trait_ids], dtype=torch.long, device=device),
+                body_region_ids=torch.tensor([region_id], dtype=torch.long, device=device),
+                scan_scale_prior=torch.tensor([scale_prior], dtype=torch.float32, device=device),
+                preservation_state_ids=torch.tensor([pres_id], dtype=torch.long, device=device),
+                log_physical_scale=torch.tensor([log_phys_scale], dtype=torch.float32, device=device),
+                has_physical_scale=torch.tensor([has_phys_scale], dtype=torch.bool, device=device),
+                sample_z=False,
+            )
+            bsdf_chunks, neur_chunks = [], []
+            rms = ctx["rms"].squeeze(-1)
+            for i in range(0, len(gpts), 32768):
+                ch = torch.from_numpy(gpts[i : i + 32768]).unsqueeze(0).to(device)
+                pn, aux = model.decode_queries(ctx, ch, use_exposure_floor=True, return_aux=True)
+                bsdf_chunks.append((aux["bridged_sdf"] * rms).squeeze(0).cpu().numpy())
+                neur_chunks.append(pn.squeeze(0).cpu().numpy())
+
+        g_bridged = np.concatenate(bsdf_chunks, axis=0).reshape(grid_res, grid_res, grid_res)
+        g_neural = np.concatenate(neur_chunks, axis=0).reshape(grid_res, grid_res, grid_res)
+        m_bridged = _grid_mc(g_bridged, gmin, step, sigma=0.0, taub=12)
+        m_neural = _grid_mc(g_neural, gmin, step, sigma=0.85, taub=12)
+
+        sc_c = compute_3d_scorecard(gt_mesh, m_const, b_pts, q_pts, q_sdf, b_exp_mask)
+        sc_b = compute_3d_scorecard(gt_mesh, m_bridged, b_pts, q_pts, q_sdf, b_exp_mask)
+        sc_n = compute_3d_scorecard(gt_mesh, m_neural, b_pts, q_pts, q_sdf, b_exp_mask)
+        agg["const_dilate"].append(sc_c)
+        agg["bridged_taub12"].append(sc_b)
+        agg["neural_taub12"].append(sc_n)
+        per_spec[sid] = {"const_dilate": sc_c, "bridged_taub12": sc_b, "neural_taub12": sc_n}
+        print(f"[{sid}] IoU: const={sc_c['iou_3d']:.3f} bridged={sc_b['iou_3d']:.3f} neural={sc_n['iou_3d']:.3f} | F1@0.02: const={sc_c['f1_02']:.3f} bridged={sc_b['f1_02']:.3f} neural={sc_n['f1_02']:.3f}")
+
+        if sid in vis_ids and gt_mesh is not None:
+            vis_rows.append({"sid": sid, "b_pts": b_pts, "gt": gt_mesh, "bridged": m_bridged, "neural": m_neural, "sc_b": sc_b, "sc_n": sc_n})
+
+    summary = {"const_d": round(const_d, 4)}
+    for m in methods:
+        summary[m] = {k: round(float(np.mean([r[k] for r in agg[m]])), 4) for k in agg[m][0]}
+
+    (out_dir / "ost094_scorecard_report.json").write_text(json.dumps({"summary": summary, "per_specimen": per_spec}, indent=2))
+    md_lines = [
+        "# OST-094 Validation Scorecard vs Zero-Learning Baselines (n=19)",
+        f"Constant dilation radius tuned to train median: `{const_d:.4f}`",
+        "",
+        "| Method | 3D IoU | 3D Dice | Vol Ratio | F1@0.01 | F1@0.02 (P / R) | HD95 | Norm Cons | Thick Ratio (Non-Exp / Exp) | Bone Contain |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for m in methods:
+        s = summary[m]
+        md_lines.append(
+            f"| `{m}` | {s['iou_3d']:.4f} | {s['dice_3d']:.4f} | {s['vol_ratio']:.3f}x | {s['f1_01']:.4f} | "
+            f"{s['f1_02']:.4f} ({s['prec_02']:.3f}/{s['rec_02']:.3f}) | {s['hd95']:.4f} | {s['normal_consistency']:.4f} | "
+            f"{s['thick_ratio_non_exp']:.2f}x / {s['thick_ratio_exp']:.2f}x | {s['bone_containment']:.3f} |"
+        )
+    md_txt = "\n".join(md_lines) + "\n"
+    (out_dir / "ost094_scorecard_report.md").write_text(md_txt)
+    print("\n" + md_txt)
+
+    if vis_rows:
+        fig = plt.figure(figsize=(15, 3.8 * len(vis_rows)), facecolor="#0f172a")
+        light = np.array([0.4, 0.5, 0.77], dtype=np.float32)
+        light /= np.linalg.norm(light)
+        for r_i, vr in enumerate(vis_rows):
+            bp = vr["b_pts"]
+            cent = bp.mean(axis=0)
+            span = max(float((bp.max(axis=0) - bp.min(axis=0)).max()) * 0.62, 0.45)
+            for c_i, (mesh, title, rgb) in enumerate([
+                (vr["gt"], f"{vr['sid']} · GT Skin", (0.25, 0.82, 0.65)),
+                (vr["bridged"], f"bridged+Taub12 (IoU={vr['sc_b']['iou_3d']:.2f}, Vol={vr['sc_b']['vol_ratio']:.2f}x)", (0.95, 0.75, 0.25)),
+                (vr["neural"], f"Neural SDF (IoU={vr['sc_n']['iou_3d']:.2f}, Vol={vr['sc_n']['vol_ratio']:.2f}x)", (0.38, 0.68, 0.96)),
+            ]):
+                ax = fig.add_subplot(len(vis_rows), 3, r_i * 3 + c_i + 1, projection="3d", facecolor="#0f172a")
+                ax.scatter(bp[::4, 0], bp[::4, 1], bp[::4, 2], s=1.5, c="#e2d4b7", alpha=0.6)
+                if mesh is not None and len(mesh.faces) > 0:
+                    m_d = mesh
+                    if len(m_d.faces) > 9000:
+                        idx = np.random.default_rng(0).choice(len(m_d.faces), 9000, replace=False)
+                        m_d = m_d.submesh([idx], append=True, repair=False)
+                    sh = np.clip(0.35 + 0.65 * np.abs(m_d.face_normals @ light), 0.2, 1.0)
+                    cols = np.stack([rgb[0] * sh, rgb[1] * sh, rgb[2] * sh, np.full(len(sh), 0.38)], axis=1)
+                    ax.add_collection3d(Poly3DCollection(m_d.vertices[m_d.faces], facecolors=cols, linewidths=0.0))
+                ax.set_xlim(cent[0] - span, cent[0] + span)
+                ax.set_ylim(cent[1] - span, cent[1] + span)
+                ax.set_zlim(cent[2] - span, cent[2] + span)
+                ax.view_init(elev=15, azim=20)
+                ax.set_box_aspect([1, 1, 1])
+                ax.set_axis_off()
+                ax.set_title(title, color="#f8fafc", fontsize=9, pad=2)
+        fig.suptitle("OST-094: Held-Out GT vs bridged_sdf+Taubin12 vs Neural SDF", color="#f8fafc", fontsize=13, fontweight="bold", y=0.995)
+        plt.tight_layout(rect=[0, 0, 1, 0.97])
+        plt.savefig(out_dir / "ost094_scorecard_comparison.png", dpi=135, facecolor="#0f172a")
+        plt.close(fig)
+
+    return summary
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="OST-064 Held-Out Validation Diagnostic")
-    parser.add_argument("--ckpt-name", default="osteowrap-hybrid-sdf-mvp.pt")
+    parser = argparse.ArgumentParser(description="OST-064 / OST-094 Held-Out Validation Diagnostic & Scorecard")
+    parser.add_argument("--ckpt-name", default="osteowrap-hybrid-sdf-final.pt")
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/val_diagnostic"))
     parser.add_argument("--hf-subpath", default="eval_outputs/val_diagnostic")
     parser.add_argument("--grid-res", type=int, default=96)
+    parser.add_argument("--scorecard", action="store_true", help="Run OST-094 3D scorecard vs zero-learning baselines")
     args = parser.parse_args()
 
     token = os.environ.get("HF_TOKEN")
     ckpt_path = Path(hf_hub_download(args.hf_repo, args.ckpt_name, token=token))
-    ds_dir = Path(snapshot_download(args.hf_dataset, repo_type="dataset", allow_patterns=["val/*"], token=token))
-    run_val_diagnostic(ckpt_path, ds_dir / "val", args.out_dir, grid_res=args.grid_res)
+    patterns = ["val/*", "train/*"] if args.scorecard else ["val/*"]
+    ds_dir = Path(snapshot_download(args.hf_dataset, repo_type="dataset", allow_patterns=patterns, token=token))
+    if args.scorecard:
+        run_scorecard_vs_baselines(ckpt_path, ds_dir / "val", ds_dir / "train", args.out_dir, grid_res=args.grid_res)
+    else:
+        run_val_diagnostic(ckpt_path, ds_dir / "val", args.out_dir, grid_res=args.grid_res)
 
     if token:
         api = HfApi(token=token)
