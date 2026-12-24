@@ -410,10 +410,15 @@ def run_full_eval_suite(
     from src.data.traits import BODY_REGIONS, PRESERVATION_STATES, REGION_TO_ID
     from src.eval.qa_suite import format_qa_markdown, run_qa_for_specimen
 
+    from src.model.shell_sdf import CoarseToFineShellNet
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     state = torch.load(ckpt_path, map_location=device)
     model_kwargs = state.get("model_kwargs", {})
-    model = HybridHullEikonalSDF(**model_kwargs).to(device)
+    if state.get("arch") == "shell_sdf":
+        model: torch.nn.Module = CoarseToFineShellNet(**model_kwargs).to(device)
+    else:
+        model = HybridHullEikonalSDF(**model_kwargs).to(device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
 

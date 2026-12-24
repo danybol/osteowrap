@@ -31,7 +31,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from src.data.build_dataset import synthetic_crop_specimen
 from src.data.traits import REGION_TO_ID
 from src.model.cvae_sdf import CVAEEikonalSDF
-from src.model.geometry import generate_genus0_outer_hull, sinkhorn_ot_match
+from src.model.geometry import generate_genus0_outer_hull, normalize_by_rms, sinkhorn_ot_match
 from src.model.hull_flow import HullToSkinFlowNet
 from src.model.hybrid_sdf import HybridHullEikonalSDF
 from src.model.losses import (
@@ -42,6 +42,7 @@ from src.model.losses import (
     focal_bce_with_logits,
     kl_divergence_gaussians,
 )
+from src.model.shell_sdf import CoarseToFineShellNet
 
 
 class Phase19Dataset(Dataset):
@@ -489,9 +490,194 @@ def train_hull_flow(
     return model, best_val
 
 
+def train_shell_sdf(
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    lr: float,
+    smoke_test: bool,
+    num_freqs: int = 3,
+    smooth_w: float = 0.20,
+    exp_pos_weight: float = 40.0,
+    exp_focal_gamma: float = 2.0,
+    exp_loss_w: float = 0.15,
+):
+    model = CoarseToFineShellNet(num_freqs=num_freqs, hull_subdiv=4).to(device)
+    print(f"Arch=shell_sdf | Params={model.count_parameters():,} | num_freqs={num_freqs}")
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+    best_val = float("inf")
+    best_state = None
+    max_steps = 20 if smoke_test else None
+    step = 0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss = 0.0
+        for (
+            bone_in,
+            q_pts,
+            q_sdf,
+            skin_pts,
+            _,
+            clade_id,
+            trait_id,
+            region_id,
+            scale_prior,
+            is_crop_bnd,
+            has_density_gt,
+            q_density,
+            q_material,
+            q_exposed,
+            pres_id,
+            log_phys_scale,
+            has_phys_scale,
+        ) in train_loader:
+            bone_in = bone_in.to(device)
+            idx = torch.randperm(q_pts.shape[1])[:2048]
+            q_sub = q_pts[:, idx].to(device).requires_grad_(True)
+            sdf_sub = q_sdf[:, idx].to(device)
+            loss_mask = (~is_crop_bnd[:, idx]).to(device)
+            skin_pts = skin_pts.to(device)
+            clade_in, trait_in, region_in, pres_in, scale_mask_in = _apply_dropout(
+                clade_id.to(device),
+                trait_id.to(device),
+                region_id.to(device),
+                pres_id.to(device),
+                has_phys_scale.to(device),
+            )
+
+            opt.zero_grad()
+            pred_sdf, ctx = model(
+                bone_in,
+                q_sub,
+                clade_ids=clade_in,
+                trait_ids=trait_in,
+                body_region_ids=region_in,
+                scan_scale_prior=scale_prior.to(device),
+                preservation_state_ids=pres_in,
+                log_physical_scale=log_phys_scale.to(device),
+                has_physical_scale=scale_mask_in,
+                return_stats=True,
+            )
+            skin_rms = normalize_by_rms(skin_pts, ctx["centroid"], ctx["rms"])
+            l_shell = chamfer_distance(ctx["shell_verts_rms"], skin_rms)
+            l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub, under_weight=1.35, loss_mask=loss_mask)
+
+            grads = torch.autograd.grad(
+                outputs=pred_sdf.sum(),
+                inputs=q_sub,
+                create_graph=True,
+                retain_graph=True,
+                only_inputs=True,
+            )[0]
+            grad_norm = torch.sqrt((grads**2).sum(dim=-1) + 1e-8)
+            m_valid = loss_mask.float()
+            l_eik = (((grad_norm - 1.0) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
+
+            q_pert = (q_sub.detach() + 0.025 * torch.randn_like(q_sub)).detach()
+            pred_sdf_pert = model.decode_queries(ctx, q_pert)
+            taylor_pred = pred_sdf + (grads * (q_pert - q_sub)).sum(dim=-1)
+            l_sdf_smooth = (((pred_sdf_pert - taylor_pred) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
+
+            exp_tgt = q_exposed[:, idx].to(device)
+            near_bone = (torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values <= 0.12) | (exp_tgt > 0.5)
+            m_exp = (loss_mask & near_bone).float()
+            l_exp = focal_bce_with_logits(
+                ctx["pred_exposed_logits"],
+                exp_tgt,
+                pos_weight=exp_pos_weight,
+                gamma=exp_focal_gamma,
+                mask=m_exp,
+            )
+
+            loss = l_sdf + 0.25 * l_shell + 0.05 * l_eik + smooth_w * l_sdf_smooth + exp_loss_w * l_exp
+            if not torch.isfinite(loss):
+                opt.zero_grad()
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            total_loss += float(loss.item())
+            step += 1
+            if max_steps and step >= max_steps:
+                break
+
+        scheduler.step()
+        model.eval()
+        val_loss = 0.0
+        with torch.no_grad():
+            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
+                pred = model(
+                    bone_in.to(device),
+                    q_pts.to(device),
+                    clade_ids=clade_id.to(device),
+                    trait_ids=trait_id.to(device),
+                    body_region_ids=region_id.to(device),
+                    scan_scale_prior=scale_prior.to(device),
+                    preservation_state_ids=pres_id.to(device),
+                    log_physical_scale=log_phys_scale.to(device),
+                    has_physical_scale=has_phys_scale.to(device),
+                )
+                val_loss += float(clamped_sdf_loss(pred, q_sdf.to(device)).item())
+        val_loss /= max(1, len(val_loader))
+        if val_loss < best_val:
+            best_val = val_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        print(f"Epoch {epoch:03d} | train={total_loss/max(1,len(train_loader)):.5f} | val_sdf={val_loss:.5f}")
+        if max_steps and step >= max_steps:
+            break
+
+    if best_state is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
+    model.eval()
+    grid_res = 40
+    g = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
+    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    step_sz = (g[-1] - g[0]) / (grid_res - 1)
+    cds = []
+    with torch.no_grad():
+        for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
+            gt_mask = q_sdf.squeeze(0).abs() < 0.045
+            if gt_mask.sum() < 50:
+                continue
+            gt_surf = q_pts.squeeze(0)[gt_mask].to(device)
+            ctx = model.encode_context(
+                bone_in.to(device),
+                clade_ids=clade_id.to(device),
+                trait_ids=trait_id.to(device),
+                body_region_ids=region_id.to(device),
+                scan_scale_prior=scale_prior.to(device),
+                preservation_state_ids=pres_id.to(device),
+                log_physical_scale=log_phys_scale.to(device),
+                has_physical_scale=has_phys_scale.to(device),
+            )
+            preds = []
+            for i in range(0, len(grid_pts), 4096):
+                chunk = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
+                preds.append(model.decode_queries(ctx, chunk).squeeze(0).cpu().numpy())
+            sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
+            if not (sdf_grid.min() < 0.0 < sdf_grid.max()):
+                continue
+            verts, _, _, _ = marching_cubes(sdf_grid, level=0.0)
+            pred_surf = torch.from_numpy((verts * step_sz + g[0]).astype(np.float32)).to(device)
+            if len(pred_surf) > 2048:
+                pred_surf = pred_surf[torch.randperm(len(pred_surf), device=device)[:2048]]
+            if len(gt_surf) > 2048:
+                gt_surf = gt_surf[torch.randperm(len(gt_surf), device=device)[:2048]]
+            cds.append(float(chamfer_distance(pred_surf.unsqueeze(0), gt_surf.unsqueeze(0)).item()))
+    val_cd = float(np.mean(cds)) if cds else float("nan")
+    print(f"Val Chamfer Distance (shell_sdf) = {val_cd:.5f} (n={len(cds)})")
+    return model, best_val
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--arch", choices=["cvae_sdf", "hull_flow", "hybrid_sdf"], required=True)
+    parser.add_argument("--arch", choices=["cvae_sdf", "hull_flow", "hybrid_sdf", "shell_sdf"], required=True)
     parser.add_argument("--dataset-dir", default="data/dataset")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
@@ -567,6 +753,14 @@ def main() -> None:
             exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
         )
         prefix = "osteowrap-hybrid-sdf"
+    elif args.arch == "shell_sdf":
+        model_kwargs["hull_subdiv"] = 4
+        model, best_val = train_shell_sdf(
+            train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
+            num_freqs=args.num_freqs, smooth_w=args.smooth_w,
+            exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
+        )
+        prefix = "osteowrap-shell-sdf"
     else:
         model, best_val = train_hull_flow(train_loader, val_loader, device, epochs, args.lr, args.smoke_test)
         prefix = "osteowrap-hull-flow"
