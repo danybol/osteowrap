@@ -242,6 +242,7 @@ class HybridHullEikonalSDF(nn.Module):
         use_exposure_floor: bool = True,
         return_aux: bool = False,
         stop_grad_exposure: bool = True,
+        external_p_exposed: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
         min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.025)
@@ -274,7 +275,7 @@ class HybridHullEikonalSDF(nn.Module):
 
         alpha = torch.sigmoid(self.alpha_head(q_tok).squeeze(-1))
         exposed_logits = self.exposed_head(q_tok).squeeze(-1)
-        p_exposed = torch.sigmoid(exposed_logits)
+        p_exposed = external_p_exposed if external_p_exposed is not None else torch.sigmoid(exposed_logits)
         p_exp_mod = p_exposed.detach() if (stop_grad_exposure and self.training) else p_exposed
 
         min_t: float | torch.Tensor = (1.0 - p_exp_mod) * self.min_thickness if use_exposure_floor else self.min_thickness
