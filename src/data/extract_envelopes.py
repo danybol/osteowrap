@@ -206,22 +206,31 @@ def _decimate_mesh(
     faces: np.ndarray,
     target_faces: int,
     single_component: bool = False,
+    smooth: bool = True,
 ) -> trimesh.Trimesh:
-    mesh = _repair_mesh(trimesh.Trimesh(vertices=verts, faces=faces, process=True), single_component=single_component)
+    mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
+    if single_component:
+        mesh = _keep_largest_mesh_component(mesh)
+    if len(mesh.faces) <= 100_000:
+        mesh = _repair_mesh(mesh, single_component=False)
     if len(mesh.faces) > target_faces:
         was_watertight = mesh.is_watertight
         # Try target_faces, then gentler cap if decimation breaks watertightness (OST-037)
-        for cap in (target_faces, max(target_faces, 50000)):
+        for cap in (target_faces, max(target_faces, 50000), max(target_faces, 100000)):
             if len(mesh.faces) <= cap:
                 continue
             ratio = float(np.clip(1.0 - (cap / float(len(mesh.faces))), 0.05, 0.90))
             v_s, f_s = fast_simplification.simplify(mesh.vertices, mesh.faces, target_reduction=ratio)
             cand = _repair_mesh(trimesh.Trimesh(vertices=v_s, faces=f_s, process=True), single_component=single_component)
-            if not was_watertight or cand.is_watertight:
+            _, edge_counts = np.unique(np.sort(cand.edges_sorted, axis=1), axis=0, return_counts=True)
+            is_manifold = not (edge_counts > 2).any()
+            if (not was_watertight or cand.is_watertight) and is_manifold:
                 mesh = cand
                 break
-    if len(mesh.faces) > 100:
-        trimesh.smoothing.filter_taubin(mesh, iterations=6)
+    else:
+        mesh = _repair_mesh(mesh, single_component=False)
+    if smooth and len(mesh.faces) > 100:
+        trimesh.smoothing.filter_taubin(mesh, lamb=0.3, nu=-0.31, iterations=4)
         trimesh.repair.fix_normals(mesh)
     return mesh
 
@@ -287,10 +296,11 @@ def _drop_ct_bed(mask: np.ndarray, norm: np.ndarray, skin_thresh: float) -> np.n
         return cleaned
     bone_counts = np.bincount(lbl[bone_seed].ravel(), minlength=num + 1)
     bone_counts[0] = 0
-    best = int(bone_counts.argmax())
-    if bone_counts[best] == 0:
+    max_bc = int(bone_counts.max())
+    if max_bc == 0:
         return cleaned
-    kept = lbl == best
+    keep_ids = np.where(bone_counts >= max(20, int(max_bc * 0.02)))[0]
+    kept = np.isin(lbl, keep_ids)
     return ndimage.binary_dilation(kept, iterations=2) & cleaned
 
 
@@ -300,6 +310,9 @@ def extract_pair(
     target_faces: int = 30000,
 ) -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
     vmin, vmax = float(np.percentile(vol, 1.0)), float(np.percentile(vol, 99.9))
+    if vmin < -1200.0 and vmax > -500.0:
+        # Clinical DICOM circular-FOV padding (e.g. -3024 or -2048): clamp to air (-1000 HU)
+        vmin = max(vmin, -1000.0)
     if vmax <= vmin:
         raise ValueError("Degenerate volume intensity range.")
     norm = np.clip((vol - vmin) / (vmax - vmin), 0.0, 1.0)
@@ -337,18 +350,21 @@ def extract_pair(
     if bone_mask.sum() < 500 or skin_mask.sum() < 2000:
         raise ValueError("Extracted bone or skin mask too small.")
 
-    # Pad binary masks by 1 voxel before marching_cubes so boundary-touching anatomy closes cleanly (OST-036)
+    # Pad binary masks before marching_cubes so boundary-touching anatomy closes cleanly (OST-036)
     b_pad = np.pad(bone_mask.astype(np.float32), 1, mode="constant", constant_values=0.0)
-    s_pad = np.pad(skin_mask.astype(np.float32), 1, mode="constant", constant_values=0.0)
+    s_pad = ndimage.gaussian_filter(
+        np.pad(skin_mask.astype(np.float32), 2, mode="constant", constant_values=0.0),
+        sigma=0.6,
+    )
     sp_arr = np.asarray(spacing, dtype=np.float32)
 
     b_verts, b_faces, _, _ = marching_cubes(b_pad, level=0.5, spacing=spacing)
     s_verts, s_faces, _, _ = marching_cubes(s_pad, level=0.5, spacing=spacing)
     b_verts = b_verts - sp_arr
-    s_verts = s_verts - sp_arr
+    s_verts = s_verts - 2.0 * sp_arr
 
-    bone_mesh = _decimate_mesh(b_verts, b_faces, target_faces, single_component=False)
-    skin_mesh = _decimate_mesh(s_verts, s_faces, target_faces, single_component=True)
+    bone_mesh = _decimate_mesh(b_verts, b_faces, target_faces, single_component=False, smooth=False)
+    skin_mesh = _decimate_mesh(s_verts, s_faces, target_faces, single_component=False, smooth=True)
 
     qc_ok, qc_reason = audit_skin_mesh(bone_mesh, skin_mesh)
     if not qc_ok:
