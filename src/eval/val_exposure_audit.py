@@ -213,9 +213,17 @@ def main() -> None:
         bone_in = torch.cat([b_pts_t, b_nrm_t], dim=-1)
 
         with torch.no_grad():
-            ctx = model.encode_context(bone_in, clade_ids=clade_id, body_region_ids=reg_id, preservation_state_ids=pres_id, sample_z=False)
             exp_ctx = _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exp_model)
-            p_exp_b = _predict_external_exposure(exp_model, exp_ctx, b_pts_t).squeeze(0).cpu().numpy()
+            bone_p_exp_t = _predict_external_exposure(exp_model, exp_ctx, b_pts_t)
+            p_exp_b = bone_p_exp_t.squeeze(0).cpu().numpy()
+            ctx = model.encode_context(
+                bone_in,
+                clade_ids=clade_id,
+                body_region_ids=reg_id,
+                preservation_state_ids=pres_id,
+                sample_z=False,
+                bone_p_exposed=bone_p_exp_t,
+            )
 
         m_pred = _reconstruct_roi_mesh(
             model, ctx, device, zoom_center, zoom_span, grid_res=96,

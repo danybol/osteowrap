@@ -12,6 +12,7 @@ def clamped_sdf_loss(
     clamp_val: float = 0.2,
     under_weight: float = 1.0,
     loss_mask: torch.Tensor | None = None,
+    point_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Surface-weighted Smooth L1 loss with optional asymmetric penalty and crop-boundary masking."""
     per_pt = F.smooth_l1_loss(pred_sdf, target_sdf, beta=0.05, reduction="none")
@@ -19,6 +20,8 @@ def clamped_sdf_loss(
     if under_weight != 1.0:
         under_mask = (target_sdf < 0.0) & (pred_sdf > target_sdf)
         weights = torch.where(under_mask, weights * under_weight, weights)
+    if point_weights is not None:
+        weights = weights * point_weights.to(per_pt.dtype)
     if loss_mask is not None:
         m = loss_mask.to(per_pt.dtype)
         return (per_pt * weights * m).sum() / m.sum().clamp(min=1.0)

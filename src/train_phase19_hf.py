@@ -262,8 +262,22 @@ def train_cvae_sdf(
                 fwd_kwargs["preservation_state_ids"] = pres_in
                 fwd_kwargs["log_physical_scale"] = log_phys_scale.to(device)
                 fwd_kwargs["has_physical_scale"] = scale_mask_in
+                # OST-092: Feed per-bone-point exposure conditioning with 25% dropout + noise
+                with torch.no_grad():
+                    q_all_dev = q_pts.to(device)
+                    q_exp_all = q_exposed.to(device)
+                    nn_q = torch.cdist(bone_in[..., :3], q_all_dev, p=2).argmin(dim=-1)
+                    b_idx = torch.arange(bone_in.shape[0], device=device)[:, None]
+                    bone_p_exp = q_exp_all[b_idx, nn_q]
+                    bone_p_exp = (bone_p_exp + 0.08 * torch.randn_like(bone_p_exp)).clamp(0.0, 1.0)
+                    keep = (torch.rand(bone_in.shape[0], 1, device=device) >= 0.25).float()
+                    bone_p_exp = bone_p_exp * keep
+                fwd_kwargs["bone_p_exposed"] = bone_p_exp
             pred_sdf, ctx = model(bone_in, q_sub, **fwd_kwargs)
-            l_sdf = clamped_sdf_loss(pred_sdf, sdf_sub, under_weight=under_w, loss_mask=loss_mask)
+            exp_sub_w = (1.0 + 3.0 * q_exposed[:, idx].to(device)) if hybrid else None
+            l_sdf = clamped_sdf_loss(
+                pred_sdf, sdf_sub, under_weight=under_w, loss_mask=loss_mask, point_weights=exp_sub_w
+            )
 
             grads = torch.autograd.grad(
                 outputs=pred_sdf.sum(),

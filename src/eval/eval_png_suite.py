@@ -334,15 +334,22 @@ def run_ost046_exposure_check(
         trait_ids = torch.tensor([encode_traits(c["traits"])], dtype=torch.long, device=device)
 
         with torch.no_grad():
-            ctx = model.encode_context(bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False)
             exp_ctx = (
                 _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
                 if exposure_model is not None
                 else None
             )
+            bone_p_exp = (
+                _predict_external_exposure(exposure_model, exp_ctx, b_pts_t)
+                if (exposure_model is not None and exp_ctx is not None)
+                else None
+            )
+            ctx = model.encode_context(
+                bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False, bone_p_exposed=bone_p_exp
+            )
             _, aux = model.decode_queries(ctx, b_pts_t, return_aux=True)
-            if exposure_model is not None and exp_ctx is not None:
-                p_exp = _predict_external_exposure(exposure_model, exp_ctx, b_pts_t).squeeze(0).cpu().numpy()
+            if bone_p_exp is not None:
+                p_exp = bone_p_exp.squeeze(0).cpu().numpy()
             else:
                 p_exp = torch.sigmoid(aux["pred_exposed_logits"]).squeeze(0).cpu().numpy()
             p_den = aux["pred_density"].squeeze(0).cpu().numpy()
@@ -618,6 +625,16 @@ def run_full_eval_suite(
         trait_ids = torch.tensor([encode_traits(spec["traits"])], dtype=torch.long, device=device)
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
+            exp_ctx = (
+                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
+                if exposure_model is not None
+                else None
+            )
+            bone_p_exp = (
+                _predict_external_exposure(exposure_model, exp_ctx, b_pts_t)
+                if (exposure_model is not None and exp_ctx is not None)
+                else None
+            )
             ctx = model.encode_context(
                 bone_in,
                 clade_ids=clade_id,
@@ -625,11 +642,7 @@ def run_full_eval_suite(
                 body_region_ids=reg_id,
                 preservation_state_ids=pres_id,
                 sample_z=False,
-            )
-            exp_ctx = (
-                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
-                if exposure_model is not None
-                else None
+                bone_p_exposed=bone_p_exp,
             )
             preds = []
             for i in range(0, len(grid_pts), 32768):

@@ -136,6 +136,10 @@ class HybridHullEikonalSDF(nn.Module):
             nn.GELU(),
             nn.Linear(d_model, 1),
         )
+        # OST-092: Per-bone-point exposure conditioning projected onto anchor tokens
+        self.bone_exp_proj = nn.Linear(1, d_model)
+        nn.init.zeros_(self.bone_exp_proj.weight)
+        nn.init.zeros_(self.bone_exp_proj.bias)
 
     def _encode_pos(self, xyz: torch.Tensor) -> torch.Tensor:
         feats = [xyz]
@@ -164,6 +168,7 @@ class HybridHullEikonalSDF(nn.Module):
         preservation_state_ids: torch.Tensor | None = None,
         log_physical_scale: torch.Tensor | None = None,
         has_physical_scale: torch.Tensor | None = None,
+        bone_p_exposed: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         b = bone_xyz_norm.shape[0]
         device = bone_xyz_norm.device
@@ -173,6 +178,13 @@ class HybridHullEikonalSDF(nn.Module):
         bone_rms = torch.cat([b_xyz_rms, bone_xyz_norm[..., 3:]], dim=-1)
 
         anchor_xyz, anchor_frames, b_tok = self.bone_encoder(bone_rms)
+        if bone_p_exposed is not None:
+            k_nbr = min(16, b_xyz_rms.shape[1])
+            d_ab = torch.cdist(anchor_xyz, b_xyz_rms, p=2)
+            nn_i = torch.topk(d_ab, k=k_nbr, dim=-1, largest=False).indices
+            b_idx = torch.arange(b, device=device)[:, None, None]
+            anchor_p_exp = bone_p_exposed.to(b_tok.dtype)[b_idx, nn_i].mean(dim=-1, keepdim=True)
+            b_tok = b_tok + self.bone_exp_proj(anchor_p_exp)
 
         if clade_ids is None:
             clade_ids = torch.zeros(b, dtype=torch.long, device=device)
@@ -327,6 +339,8 @@ class HybridHullEikonalSDF(nn.Module):
         preservation_state_ids: torch.Tensor | None = None,
         log_physical_scale: torch.Tensor | None = None,
         has_physical_scale: torch.Tensor | None = None,
+        bone_p_exposed: torch.Tensor | None = None,
+        external_p_exposed: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         ctx = self.encode_context(
             bone_xyz_norm,
@@ -339,12 +353,17 @@ class HybridHullEikonalSDF(nn.Module):
             preservation_state_ids=preservation_state_ids,
             log_physical_scale=log_physical_scale,
             has_physical_scale=has_physical_scale,
+            bone_p_exposed=bone_p_exposed,
         )
         if return_stats:
-            pred_sdf, aux = self.decode_queries(ctx, query_xyz, protrusion_mask=protrusion_mask, return_aux=True)
+            pred_sdf, aux = self.decode_queries(
+                ctx, query_xyz, protrusion_mask=protrusion_mask, return_aux=True, external_p_exposed=external_p_exposed
+            )
             ctx.update(aux)
             return pred_sdf, ctx
-        return self.decode_queries(ctx, query_xyz, protrusion_mask=protrusion_mask)
+        return self.decode_queries(
+            ctx, query_xyz, protrusion_mask=protrusion_mask, external_p_exposed=external_p_exposed
+        )
 
     def count_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
