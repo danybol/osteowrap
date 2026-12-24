@@ -141,7 +141,7 @@ def main() -> None:
 
     st = torch.load(ckpt, map_location=device)
     model = HybridHullEikonalSDF(**st.get("model_kwargs", {})).to(device)
-    model.load_state_dict(st["model_state_dict"])
+    model.load_state_dict(st["model_state_dict"], strict=False)
     model.eval()
 
     grid_res = 96

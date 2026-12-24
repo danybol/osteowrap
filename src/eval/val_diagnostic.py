@@ -112,7 +112,7 @@ def run_val_diagnostic(
         model: torch.nn.Module = CoarseToFineShellNet(**model_kwargs).to(device)
     else:
         model = HybridHullEikonalSDF(**model_kwargs).to(device)
-    model.load_state_dict(state["model_state_dict"])
+    model.load_state_dict(state["model_state_dict"], strict=False)
     model.eval()
 
     npz_files = sorted(val_dir.glob("*.npz"))
@@ -532,7 +532,7 @@ def run_scorecard_vs_baselines(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     state = torch.load(ckpt_path, map_location=device)
     model = HybridHullEikonalSDF(**state.get("model_kwargs", {})).to(device)
-    model.load_state_dict(state["model_state_dict"])
+    model.load_state_dict(state["model_state_dict"], strict=False)
     model.eval()
 
     # Tune constant dilation radius to training median thickness
