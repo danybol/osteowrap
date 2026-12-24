@@ -283,6 +283,8 @@ class HybridHullEikonalSDF(nn.Module):
         thickness = min_t + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
         if use_exposure_floor:
             alpha = alpha * (1.0 - p_exp_mod)
+            if external_p_exposed is not None:
+                thickness = thickness * (1.0 - 0.85 * p_exp_mod)
 
         if protrusion_mask is not None:
             # protrusion_mask: (B, N_bone) bool -> project to nearest bone point per query

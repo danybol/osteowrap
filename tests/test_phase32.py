@@ -68,7 +68,7 @@ def test_external_p_exposed_wiring() -> None:
     b_pts = torch.randn(1, 128, 3)
     b_nrm = torch.nn.functional.normalize(b_pts, dim=-1)
     bone = torch.cat([b_pts, b_nrm], dim=-1)
-    q = torch.randn(1, 32, 3)
+    q = b_pts[:, :32, :].clone()
     cid = torch.zeros(1, dtype=torch.long)
     rid = torch.zeros(1, dtype=torch.long)
 

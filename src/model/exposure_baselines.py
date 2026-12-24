@@ -242,8 +242,9 @@ class StandaloneBoneExposureNet(nn.Module):
         bridged_sdf: torch.Tensor | None = None,
         bridged_vol: torch.Tensor | None = None,
         bone_logits: torch.Tensor | None = None,
+        core_suppress: bool = True,
     ) -> torch.Tensor:
-        """Predict calibrated exposure probabilities with fixed Gaussian proximity envelope."""
+        """Predict calibrated exposure probabilities with fixed Gaussian proximity envelope and core suppression."""
         q_logits, _ = self.forward_queries(
             bone_xyz,
             bone_nrm,
@@ -256,4 +257,11 @@ class StandaloneBoneExposureNet(nn.Module):
         )
         min_bd = torch.cdist(query_xyz, bone_xyz, p=2).min(dim=-1).values
         prox = torch.exp(-((min_bd / max(self.prox_sigma, 1e-4)) ** 2))
-        return torch.sigmoid(q_logits) * prox
+        probs = torch.sigmoid(q_logits) * prox
+        if core_suppress:
+            cent = bone_xyz.mean(dim=1, keepdim=True)
+            rms = torch.sqrt(((bone_xyz - cent) ** 2).sum(dim=-1).mean(dim=1, keepdim=True)).clamp(min=1e-4)
+            q_rad_rms = torch.linalg.norm((query_xyz - cent) / rms.unsqueeze(-1), dim=-1)
+            gate = torch.sigmoid((q_rad_rms - 0.95) / 0.12)
+            probs = (probs * gate * 1.4).clamp(0.0, 1.0)
+        return probs
