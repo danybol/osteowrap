@@ -443,15 +443,21 @@ def compute_3d_scorecard(
     q_pts: np.ndarray,
     q_sdf: np.ndarray,
     b_exp_mask: np.ndarray,
+    grid_axes: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+    pred_grid: np.ndarray | None = None,
 ) -> dict[str, float]:
     """OST-094: Compute 3D IoU/Dice, Vol Ratio, F-Score@0.01/0.02, HD95, Normal Consistency, Thickness Ratio, Containment."""
+    from scipy.interpolate import RegularGridInterpolator
+
     if gt_mesh is None or pred_mesh is None or len(pred_mesh.faces) < 4 or len(gt_mesh.faces) < 4:
         return {k: 0.0 for k in ("iou_3d", "dice_3d", "vol_ratio", "f1_01", "prec_01", "rec_01", "f1_02", "prec_02", "rec_02", "hd95", "normal_consistency", "thick_ratio_non_exp", "thick_ratio_exp", "bone_containment")}
 
-    # 1. 3D IoU / Dice on query points
+    # 1. 3D IoU / Dice on query points (fast SDF grid interpolation avoids BVH OOM)
     gt_occ = q_sdf <= 0.0
-    if pred_mesh.is_watertight:
-        pred_occ = pred_mesh.contains(q_pts)
+    interp = None
+    if grid_axes is not None and pred_grid is not None:
+        interp = RegularGridInterpolator(grid_axes, pred_grid, bounds_error=False, fill_value=1.0)
+        pred_occ = interp(q_pts) <= 0.0
     else:
         p_surf_tmp, _ = trimesh.sample.sample_surface(pred_mesh, 8000)
         pred_occ = cKDTree(p_surf_tmp).query(q_pts, k=1)[0] <= 0.02
@@ -495,8 +501,8 @@ def compute_3d_scorecard(
 
     # 7. Non-exposed Bone Containment Rate
     b_non = b_pts[non_m]
-    if pred_mesh.is_watertight and len(b_non) > 0:
-        cont = float(np.mean(pred_mesh.contains(b_non)))
+    if interp is not None and len(b_non) > 0:
+        cont = float(np.mean(interp(b_non) <= 0.0))
     else:
         cont = 0.0
 
@@ -632,9 +638,9 @@ def run_scorecard_vs_baselines(
         m_bridged = _grid_mc(g_bridged, gmin, step, sigma=0.0, taub=12)
         m_neural = _grid_mc(g_neural, gmin, step, sigma=0.85, taub=12)
 
-        sc_c = compute_3d_scorecard(gt_mesh, m_const, b_pts, q_pts, q_sdf, b_exp_mask)
-        sc_b = compute_3d_scorecard(gt_mesh, m_bridged, b_pts, q_pts, q_sdf, b_exp_mask)
-        sc_n = compute_3d_scorecard(gt_mesh, m_neural, b_pts, q_pts, q_sdf, b_exp_mask)
+        sc_c = compute_3d_scorecard(gt_mesh, m_const, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_const)
+        sc_b = compute_3d_scorecard(gt_mesh, m_bridged, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_bridged)
+        sc_n = compute_3d_scorecard(gt_mesh, m_neural, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_neural)
         agg["const_dilate"].append(sc_c)
         agg["bridged_taub12"].append(sc_b)
         agg["neural_taub12"].append(sc_n)
