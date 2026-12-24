@@ -39,8 +39,10 @@ from src.model.losses import (
     chamfer_distance,
     clamped_sdf_loss,
     eikonal_loss,
+    exposure_ranking_loss,
     focal_bce_with_logits,
     kl_divergence_gaussians,
+    soft_dice_loss_with_logits,
 )
 from src.model.shell_sdf import CoarseToFineShellNet
 
@@ -311,15 +313,26 @@ def train_cvae_sdf(
                     l_mat = (F.cross_entropy(ctx["pred_material_logits"].transpose(1, 2), mat_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
                     loss = loss + 0.05 * l_dens + 0.02 * l_mat
                 exp_tgt = q_exposed[:, idx].to(device)
-                near_bone = (torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values <= 0.12) | (exp_tgt > 0.5)
-                m_exp = (loss_mask & near_bone).float()
-                l_exp = focal_bce_with_logits(
+                bd_sub = torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values
+                m_exp = loss_mask.float()
+                l_exp_bce = focal_bce_with_logits(
                     ctx["pred_exposed_logits"],
                     exp_tgt,
                     pos_weight=exp_pos_weight,
                     gamma=exp_focal_gamma,
                     mask=m_exp,
                 )
+                l_exp_dice = soft_dice_loss_with_logits(
+                    ctx["pred_exposed_logits"],
+                    exp_tgt,
+                    mask=m_exp,
+                )
+                l_exp_rank = exposure_ranking_loss(
+                    ctx["pred_exposed_logits"],
+                    exp_tgt,
+                    hard_neg_mask=(bd_sub <= 0.05) & loss_mask,
+                )
+                l_exp = l_exp_bce + 0.5 * l_exp_dice + 0.25 * l_exp_rank
                 loss = loss + exp_loss_w * l_exp
 
             if not torch.isfinite(loss):

@@ -241,6 +241,7 @@ class HybridHullEikonalSDF(nn.Module):
         protrusion_mask: torch.Tensor | None = None,
         use_exposure_floor: bool = True,
         return_aux: bool = False,
+        stop_grad_exposure: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
         min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.025)
@@ -274,12 +275,13 @@ class HybridHullEikonalSDF(nn.Module):
         alpha = torch.sigmoid(self.alpha_head(q_tok).squeeze(-1))
         exposed_logits = self.exposed_head(q_tok).squeeze(-1)
         p_exposed = torch.sigmoid(exposed_logits)
+        p_exp_mod = p_exposed.detach() if (stop_grad_exposure and self.training) else p_exposed
 
-        min_t: float | torch.Tensor = (1.0 - p_exposed) * self.min_thickness if use_exposure_floor else self.min_thickness
+        min_t: float | torch.Tensor = (1.0 - p_exp_mod) * self.min_thickness if use_exposure_floor else self.min_thickness
         span = self.max_thickness - min_t
         thickness = min_t + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
         if use_exposure_floor:
-            alpha = alpha * (1.0 - p_exposed)
+            alpha = alpha * (1.0 - p_exp_mod)
 
         if protrusion_mask is not None:
             # protrusion_mask: (B, N_bone) bool -> project to nearest bone point per query

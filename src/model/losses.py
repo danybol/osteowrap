@@ -117,3 +117,47 @@ def focal_bce_with_logits(
     return bce.mean()
 
 
+def soft_dice_loss_with_logits(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    eps: float = 1e-4,
+) -> torch.Tensor:
+    """Soft Dice loss on binary logits to directly optimize F1/PR-AUC under class imbalance."""
+    probs = torch.sigmoid(logits)
+    t = targets.to(probs.dtype)
+    if mask is not None:
+        m = mask.to(probs.dtype)
+        probs = probs * m
+        t = t * m
+    inter = (probs * t).sum(dim=-1)
+    denom = probs.sum(dim=-1) + t.sum(dim=-1)
+    dice = (2.0 * inter + eps) / (denom + eps)
+    return (1.0 - dice).mean()
+
+
+def exposure_ranking_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    hard_neg_mask: torch.Tensor | None = None,
+    margin: float = 1.5,
+) -> torch.Tensor:
+    """Pairwise margin ranking loss pushing positive exposed logits above hard negative logits."""
+    losses = []
+    for b in range(logits.shape[0]):
+        pos = logits[b][targets[b] > 0.5]
+        neg_m = targets[b] <= 0.5
+        if hard_neg_mask is not None:
+            neg_m = neg_m & hard_neg_mask[b]
+        neg = logits[b][neg_m]
+        if len(pos) == 0 or len(neg) == 0:
+            continue
+        p_sub = pos[: min(256, len(pos))].unsqueeze(1)
+        n_sub = neg[: min(512, len(neg))].unsqueeze(0)
+        losses.append(F.relu(margin - (p_sub - n_sub)).mean())
+    if not losses:
+        return logits.sum() * 0.0
+    return torch.stack(losses).mean()
+
+
+
