@@ -207,6 +207,93 @@ def check_exposure_contrast(
     return out
 
 
+def select_fossil_exposure_roi(b_pts: np.ndarray, slug: str = "") -> tuple[np.ndarray, np.ndarray]:
+    """OST-086: Tag exposed-structure ROI (tusks/teeth/horns) vs buried torso/skull control points."""
+    ext = b_pts.max(axis=0) - b_pts.min(axis=0)
+    h_ax = 0 if ext[0] >= ext[1] else 1
+    q_ant = np.quantile(b_pts[:, h_ax], 0.14)
+    ant = b_pts[:, h_ax] <= q_ant
+    # Control: mid-body torso/skull away from anterior protrusion
+    q_mid_lo = np.quantile(b_pts[:, h_ax], 0.35)
+    q_mid_hi = np.quantile(b_pts[:, h_ax], 0.75)
+    ctrl = (b_pts[:, h_ax] >= q_mid_lo) & (b_pts[:, h_ax] <= q_mid_hi)
+
+    if "mammuthus" in slug.lower() and np.any(ant):
+        # Distal tusks protrude anteriorly and laterally from midline
+        x_med = float(np.median(b_pts[ant, 0]))
+        tusk_mask = ant & (np.abs(b_pts[:, 0] - x_med) >= 0.04)
+        if np.sum(tusk_mask) >= 32:
+            return tusk_mask, ctrl
+    return ant, ctrl
+
+
+def compute_roi_exposure_metrics(
+    b_pts: np.ndarray,
+    skin: trimesh.Trimesh,
+    p_exposed: np.ndarray,
+    roi_mask: np.ndarray,
+    ctrl_mask: np.ndarray,
+    tight_before_vol: float | None = None,
+    tight_after_vol: float | None = None,
+    slug: str = "",
+) -> dict[str, Any]:
+    """OST-086: Visually grounded ROI exposure gap, distal sheath thickness, and inter-tusk bridging check."""
+    from scipy.spatial import cKDTree
+
+    roi_pts = b_pts[roi_mask] if np.any(roi_mask) else b_pts
+    roi_p = p_exposed[roi_mask] if np.any(roi_mask) else p_exposed
+    ctrl_p = p_exposed[ctrl_mask] if np.any(ctrl_mask) else p_exposed
+
+    roi_mean = float(np.mean(roi_p))
+    ctrl_mean = float(np.mean(ctrl_p))
+    gap = roi_mean - ctrl_mean
+    ratio = roi_mean / max(ctrl_mean, 1e-4)
+
+    sheath_p50 = 0.0
+    sheath_mean = 0.0
+    if len(skin.faces) > 0 and len(roi_pts) > 0:
+        s_pts, _ = trimesh.sample.sample_surface(skin, 20000)
+        dists, _ = cKDTree(s_pts).query(roi_pts, k=1)
+        sheath_p50 = float(np.median(dists))
+        sheath_mean = float(np.mean(dists))
+
+    inter_tusk_bridged = None
+    if "mammuthus" in slug.lower() and len(roi_pts) >= 20 and skin.is_watertight:
+        x_med = float(np.median(roi_pts[:, 0]))
+        left = roi_pts[roi_pts[:, 0] < x_med - 0.05]
+        right = roi_pts[roi_pts[:, 0] > x_med + 0.05]
+        if len(left) >= 5 and len(right) >= 5:
+            p_l = left.mean(axis=0)
+            p_r = right.mean(axis=0)
+            ts = np.linspace(0.25, 0.75, 17)[:, None]
+            chord = p_l[None, :] * (1.0 - ts) + p_r[None, :] * ts
+            inter_tusk_bridged = float(np.mean(skin.contains(chord)))
+
+    tight_delta = None
+    if tight_before_vol is not None and tight_after_vol is not None and tight_before_vol > 1e-8:
+        tight_delta = float((tight_before_vol - tight_after_vol) / tight_before_vol * 100.0)
+
+    status = _gate(
+        gap,
+        pass_ok=(gap >= 0.25 and ratio >= 1.8),
+        warn_ok=(gap >= 0.10 and ratio >= 1.25),
+    )
+    out: dict[str, Any] = {
+        "roi_p_exposed_mean": round(roi_mean, 4),
+        "ctrl_p_exposed_mean": round(ctrl_mean, 4),
+        "roi_p_exposed_gap": round(gap, 4),
+        "roi_contrast": round(ratio, 3),
+        "roi_sheath_p50": round(sheath_p50, 4),
+        "roi_sheath_mean": round(sheath_mean, 4),
+        "status": status,
+    }
+    if tight_delta is not None:
+        out["tight_roi_vol_delta_pct"] = round(tight_delta, 3)
+    if inter_tusk_bridged is not None:
+        out["inter_tusk_bridged_frac"] = round(inter_tusk_bridged, 3)
+    return out
+
+
 def check_orientation_and_aspect(bone: trimesh.Trimesh, skin: trimesh.Trimesh) -> dict[str, Any]:
     """(5) Principal-axis orientation & aspect-ratio sanity check + bone containment."""
     if len(bone.vertices) < 4 or len(skin.vertices) < 4:
@@ -446,8 +533,11 @@ def run_qa_for_specimen(
     pred_q_sdf: np.ndarray | None = None,
     grid_min: np.ndarray | float | None = None,
     grid_max: np.ndarray | float | None = None,
+    tight_before_vol: float | None = None,
+    tight_after_vol: float | None = None,
+    slug: str = "",
 ) -> dict[str, Any]:
-    """Run all OST-052 + OST-055 + OST-063 QA checks and compute an overall PASS/WARN/FAIL verdict."""
+    """Run all OST-052 + OST-055 + OST-063 + OST-086 QA checks and compute an overall PASS/WARN/FAIL verdict."""
     c1 = check_connected_components(skin)
     c2 = check_surface_roughness(skin)
     c5 = check_orientation_and_aspect(bone, skin)
@@ -480,6 +570,19 @@ def run_qa_for_specimen(
             p_exposed, anterior_mask, before_vol=before_vol, after_vol=after_vol
         )
 
+    if b_pts is not None and p_exposed is not None:
+        roi_m, ctrl_m = select_fossil_exposure_roi(b_pts, slug=slug)
+        checks["roi_exposure"] = compute_roi_exposure_metrics(
+            b_pts,
+            skin,
+            p_exposed,
+            roi_m,
+            ctrl_m,
+            tight_before_vol=tight_before_vol,
+            tight_after_vol=tight_after_vol,
+            slug=slug,
+        )
+
     statuses = [v["status"] for v in checks.values()]
     if "FAIL" in statuses:
         overall = "FAIL"
@@ -492,11 +595,11 @@ def run_qa_for_specimen(
 
 
 def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
-    """Format multi-specimen OST-052/055/063 QA report as a concise Markdown table."""
+    """Format multi-specimen OST-052/055/063/086 QA report as a concise Markdown table."""
     lines = [
-        "# OST-052 / OST-055 / OST-063 Automated Mesh & Field QA Report",
+        "# OST-052 / OST-055 / OST-063 / OST-086 Automated Mesh & Field QA Report",
         "",
-        "| Target | Overall | Components | Laplacian Energy | Z/XY Banding | Boundary Clip | alpha Grad | p_exp Ant/Glob | Axis Cos | Torso Fill / Deep-Cav FN |",
+        "| Target | Overall | Components | Laplacian Energy | Z/XY Banding | Boundary Clip | alpha Grad | ROI vs Ctrl p_exp (Sheath p50) | Axis Cos | Torso Fill / Deep-Cav FN |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for name, res in report.items():
@@ -508,13 +611,18 @@ def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
         oa = ch["orientation_aspect"]
         cb = ch.get("cavity_bridging", {})
         al = ch.get("alpha_smoothness", {})
+        rexp = ch.get("roi_exposure", {})
         ex = ch.get("exposure_contrast", {})
         al_str = f"{al.get('alpha_grad_rms', '-')} ({al.get('status', '-')})" if al else "-"
-        ex_str = (
-            f"{ex.get('p_exposed_anterior_mean', '-')} / {ex.get('p_exposed_global_mean', '-')} ({ex.get('status', '-')})"
-            if ex
-            else "-"
-        )
+        if rexp:
+            ex_str = (
+                f"{rexp.get('roi_p_exposed_mean', '-')} / {rexp.get('ctrl_p_exposed_mean', '-')} "
+                f"(sheath={rexp.get('roi_sheath_p50', '-')}, {rexp.get('status', '-')})"
+            )
+        elif ex:
+            ex_str = f"{ex.get('p_exposed_anterior_mean', '-')} / {ex.get('p_exposed_global_mean', '-')} ({ex.get('status', '-')})"
+        else:
+            ex_str = "-"
         cb_str = (
             f"{cb.get('torso_hull_fill_ratio', '-')} / {cb.get('deep_cavity_fn', '-')} [{cb.get('status', '-')}]"
             if cb

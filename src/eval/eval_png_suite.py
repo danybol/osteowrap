@@ -189,11 +189,17 @@ def _prepare_exposure_ctx(
     bone_nrm: torch.Tensor,
     clade_id: torch.Tensor,
     region_id: torch.Tensor,
+    exposure_model: StandaloneBoneExposureNet | None = None,
 ) -> dict[str, Any]:
     cent = bone_pts.mean(dim=1, keepdim=True)
     rms = torch.sqrt(((bone_pts - cent) ** 2).sum(dim=-1).mean(dim=1, keepdim=True)).unsqueeze(-1).clamp(min=1e-4)
     b_rms = normalize_by_rms(bone_pts, cent, rms)
     bvol = precompute_bridged_volume_rms(b_rms, grid_res=64, close_radius=0.33, flood_fill=True)
+    bone_logits = (
+        exposure_model.forward_bone(bone_pts, bone_nrm, clade_ids=clade_id, region_ids=region_id, bridged_vol=bvol)
+        if exposure_model is not None
+        else None
+    )
     return {
         "bone_pts": bone_pts,
         "bone_nrm": bone_nrm,
@@ -203,6 +209,7 @@ def _prepare_exposure_ctx(
         "rms": rms,
         "b_rms": b_rms,
         "bvol": bvol,
+        "bone_logits": bone_logits,
     }
 
 
@@ -220,15 +227,16 @@ def _predict_external_exposure(
         flood_fill=True,
         precomputed=exp_ctx["bvol"],
     )
-    ql, _ = exposure_model.forward_queries(
+    return exposure_model.predict_probs(
         exp_ctx["bone_pts"],
         exp_ctx["bone_nrm"],
         query_pts,
         clade_ids=exp_ctx["clade_id"],
         region_ids=exp_ctx["region_id"],
         bridged_sdf=bsdf,
+        bridged_vol=exp_ctx["bvol"],
+        bone_logits=exp_ctx.get("bone_logits"),
     )
-    return torch.sigmoid(ql)
 
 
 def _local_mc(
@@ -328,7 +336,7 @@ def run_ost046_exposure_check(
         with torch.no_grad():
             ctx = model.encode_context(bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False)
             exp_ctx = (
-                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id)
+                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
                 if exposure_model is not None
                 else None
             )
@@ -352,6 +360,18 @@ def run_ost046_exposure_check(
             zoom_center,
             zoom_span,
             grid_res=128,
+            use_exposure_floor=True,
+            exposure_model=exposure_model,
+            exp_ctx=exp_ctx,
+        )
+        m_tight_before = _local_mc(model, ctx, device, zoom_center, 0.18, grid_res=96, use_exposure_floor=False)
+        m_tight_after = _local_mc(
+            model,
+            ctx,
+            device,
+            zoom_center,
+            0.18,
+            grid_res=96,
             use_exposure_floor=True,
             exposure_model=exposure_model,
             exp_ctx=exp_ctx,
@@ -385,6 +405,8 @@ def run_ost046_exposure_check(
             "pred_density_anterior_mean": float(p_den[local_idx].mean()),
             "before_vol": float(abs(m_before.volume)) if m_before else 0.0,
             "after_vol": float(abs(m_after.volume)) if m_after else 0.0,
+            "tight_before_vol": float(abs(m_tight_before.volume)) if m_tight_before else 0.0,
+            "tight_after_vol": float(abs(m_tight_after.volume)) if m_tight_after else 0.0,
         }
 
     fig.suptitle("OST-046: is_exposed Flesh-Floor Modulation on T. rex Teeth & Mammuthus Tusks", color="#f8fafc", fontsize=14, fontweight="bold", y=0.98)
@@ -605,7 +627,7 @@ def run_full_eval_suite(
                 sample_z=False,
             )
             exp_ctx = (
-                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id)
+                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
                 if exposure_model is not None
                 else None
             )
@@ -664,6 +686,8 @@ def run_full_eval_suite(
         ant_mask = b_pts[:, h_ax] <= np.quantile(b_pts[:, h_ax], 0.12)
         b_vol = ost046_res.get("trex_jaws" if spec["slug"] == "trex" else "mammuthus_tusks", {}).get("before_vol")
         a_vol = ost046_res.get("trex_jaws" if spec["slug"] == "trex" else "mammuthus_tusks", {}).get("after_vol")
+        tb_vol = ost046_res.get("trex_jaws" if spec["slug"] == "trex" else "mammuthus_tusks", {}).get("tight_before_vol")
+        ta_vol = ost046_res.get("trex_jaws" if spec["slug"] == "trex" else "mammuthus_tusks", {}).get("tight_after_vol")
 
         qa_report[spec["slug"]] = run_qa_for_specimen(
             b_norm,
@@ -678,6 +702,9 @@ def run_full_eval_suite(
             after_vol=a_vol if spec["slug"] in ("trex", "mammuthus") else None,
             grid_min=g_min,
             grid_max=g_max,
+            tight_before_vol=tb_vol if spec["slug"] in ("trex", "mammuthus") else None,
+            tight_after_vol=ta_vol if spec["slug"] in ("trex", "mammuthus") else None,
+            slug=spec["slug"],
         )
         metrics_report[spec["slug"]] = compute_mesh_metrics(b_norm, skin)
         print(f"[{spec['slug']}] QA={qa_report[spec['slug']]['overall_status']} | faces={len(skin.faces)} | wt={skin.is_watertight}")
