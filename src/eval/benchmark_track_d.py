@@ -74,8 +74,10 @@ def _extract_mesh_sdf(
     grid_res: int = 96,
     taubin_iters: int = 12,
 ) -> tuple[trimesh.Trimesh | None, np.ndarray, np.ndarray]:
-    b_center = 0.5 * (b_norm.bounds[0] + b_norm.bounds[1])
-    half_span = float((b_norm.bounds[1] - b_norm.bounds[0]).max()) * 0.5 + 0.45
+    pts_v = np.asarray(b_norm.vertices, dtype=np.float64)
+    b_min_v, b_max_v = pts_v.min(axis=0), pts_v.max(axis=0)
+    b_center = 0.5 * (b_min_v + b_max_v)
+    half_span = float((b_max_v - b_min_v).max()) * 0.5 + 0.45
     gx = np.linspace(b_center[0] - half_span, b_center[0] + half_span, grid_res, dtype=np.float32)
     gy = np.linspace(b_center[1] - half_span, b_center[1] + half_span, grid_res, dtype=np.float32)
     gz = np.linspace(b_center[2] - half_span, b_center[2] + half_span, grid_res, dtype=np.float32)
