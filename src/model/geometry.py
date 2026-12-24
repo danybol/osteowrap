@@ -151,6 +151,8 @@ def precompute_bridged_volume_rms(
     b, _, _ = bone_xyz_rms.shape
     device = bone_xyz_rms.device
     dtype = bone_xyz_rms.dtype
+    req_ext = float(bone_xyz_rms.abs().max().detach().item()) + 0.45
+    extent = max(float(extent), req_ext)
     step_sz = (2.0 * extent) / (grid_res - 1)
     if close_iters is None:
         close_iters = max(2, int(round(close_radius / step_sz)))
@@ -160,14 +162,17 @@ def precompute_bridged_volume_rms(
     b_idx = torch.arange(b, device=device)[:, None]
     occ[b_idx, 0, coords[..., 0], coords[..., 1], coords[..., 2]] = 1.0
 
-    # Morphological closing: dilate -> (optional) interior flood-fill -> erode
-    # Flood-filling while dilated prevents 1-voxel diagonal leaks; eroding afterward restores exact outer boundary.
-    for _ in range(close_iters):
-        occ = F.max_pool3d(occ, kernel_size=3, stride=1, padding=1)
+    # OST-058: Isotropic 3D spherical morphological closing: dilate -> flood-fill -> erode
+    r_vox = max(1, int(close_iters))
+    ax = torch.arange(-r_vox, r_vox + 1, device=device, dtype=dtype)
+    gx, gy, gz = torch.meshgrid(ax, ax, ax, indexing="ij")
+    sphere = ((gx**2 + gy**2 + gz**2) <= (r_vox + 0.25) ** 2).to(dtype).view(1, 1, 2 * r_vox + 1, 2 * r_vox + 1, 2 * r_vox + 1)
+    sphere_sum = float(sphere.sum().item())
+
+    occ = (F.conv3d(occ, sphere, padding=r_vox) > 0.5).to(dtype)
     if flood_fill:
         occ = _flood_fill_interior_holes(occ)
-    for _ in range(close_iters):
-        occ = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
+    occ = (F.conv3d(occ, sphere, padding=r_vox) >= (sphere_sum - 0.5)).to(dtype)
 
     eroded = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
     boundary = (occ > 0.5) & (eroded < 0.5)
@@ -201,7 +206,7 @@ def compute_bridged_sdf_rms(
     flood_fill: bool = True,
     precomputed: dict[str, Any] | None = None,
 ) -> torch.Tensor:
-    """Fast GPU-native morphological-close + flood-fill bridged bone SDF (B, Q, 1) in RMS-normalized space."""
+    """Fast GPU-native isotropic spherical-close + flood-fill bridged bone SDF (B, Q, 1) in RMS-normalized space."""
     import torch.nn.functional as F
 
     b = bone_xyz_rms.shape[0]
@@ -232,7 +237,7 @@ def compute_bridged_sdf_rms(
         else:
             dists = _safe_cdist(query_xyz_rms[i], surf_pts)
         d = -tau * torch.logsumexp(-dists / tau, dim=-1)
-        signed_d = torch.where(q_occ[i] > 0.5, -d, d)
+        signed_d = torch.tanh((0.5 - q_occ[i]) * 6.0) * d
         out_dists.append(signed_d)
 
     return torch.stack(out_dists, dim=0).unsqueeze(-1)

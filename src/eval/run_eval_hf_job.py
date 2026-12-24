@@ -36,6 +36,8 @@ def main() -> None:
     parser.add_argument("--n-bone-pts", type=int, default=4096)
     parser.add_argument("--prune-islands", action="store_true")
     parser.add_argument("--smooth-sdf-sigma", type=float, default=0.0)
+    parser.add_argument("--taubin-iters", type=int, default=0)
+    parser.add_argument("--bone-sampling", choices=["uniform", "curvature"], default="uniform")
     args = parser.parse_args()
 
     token = os.environ.get("HF_TOKEN")
@@ -59,6 +61,8 @@ def main() -> None:
         n_bone_pts=args.n_bone_pts,
         prune_islands=args.prune_islands,
         smooth_sdf_sigma=args.smooth_sdf_sigma,
+        taubin_iters=args.taubin_iters,
+        bone_sampling=args.bone_sampling,
     )
 
     if token:

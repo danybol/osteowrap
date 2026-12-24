@@ -365,6 +365,34 @@ def _auto_feature_regions(b_norm: trimesh.Trimesh) -> list[tuple[str, np.ndarray
     ]
 
 
+def sample_bone_points(
+    mesh: trimesh.Trimesh,
+    n_pts: int,
+    mode: str = "uniform",
+) -> tuple[np.ndarray, np.ndarray]:
+    """OST-057: Sample bone surface points uniformly or with curvature weighting."""
+    if mode != "curvature" or len(mesh.faces) < 16:
+        b_pts, b_fidx = trimesh.sample.sample_surface(mesh, n_pts)
+        b_nrm = np.nan_to_num(mesh.face_normals[b_fidx], nan=0.0)
+        return b_pts, b_nrm
+
+    # Oversample 3x uniformly, then weight by local normal variation (curvature proxy)
+    b_pts_pool, b_fidx_pool = trimesh.sample.sample_surface(mesh, n_pts * 3)
+    b_nrm_pool = np.nan_to_num(mesh.face_normals[b_fidx_pool], nan=0.0)
+    # Use face area + adjacent face angle to weight high-curvature regions (teeth, tusks, claws)
+    face_curv = np.ones(len(mesh.faces), dtype=np.float64)
+    if len(mesh.face_adjacency) > 0:
+        adj = mesh.face_adjacency
+        ang = mesh.face_adjacency_angles
+        np.add.at(face_curv, adj[:, 0], ang)
+        np.add.at(face_curv, adj[:, 1], ang)
+    w = np.clip(face_curv[b_fidx_pool], 0.5, 6.0)
+    probs = w / w.sum()
+    rng = np.random.default_rng(42)
+    sel = rng.choice(len(b_pts_pool), size=n_pts, replace=False, p=probs)
+    return b_pts_pool[sel], b_nrm_pool[sel]
+
+
 def run_full_eval_suite(
     ckpt_path: Path,
     targets_dir: Path,
@@ -373,16 +401,19 @@ def run_full_eval_suite(
     n_bone_pts: int = 4096,
     prune_islands: bool = False,
     smooth_sdf_sigma: float = 0.0,
+    taubin_iters: int = 0,
+    bone_sampling: str = "uniform",
 ) -> dict[str, Any]:
-    """Run OST-047 overviews/closeups + OST-046 exposure + OST-052 automated QA across all available targets."""
+    """Run OST-047 overviews/closeups + OST-046 exposure + OST-052/055/063 automated QA across all available targets."""
     from scipy.ndimage import gaussian_filter
 
     from src.data.traits import BODY_REGIONS, PRESERVATION_STATES, REGION_TO_ID
     from src.eval.qa_suite import format_qa_markdown, run_qa_for_specimen
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = HybridHullEikonalSDF().to(device)
     state = torch.load(ckpt_path, map_location=device)
+    model_kwargs = state.get("model_kwargs", {})
+    model = HybridHullEikonalSDF(**model_kwargs).to(device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
 
@@ -424,11 +455,6 @@ def run_full_eval_suite(
     pres_id = torch.tensor([PRESERVATION_STATES.index("fresh_live")], dtype=torch.long, device=device)
     reg_id = torch.tensor([REGION_TO_ID["full_body"]], dtype=torch.long, device=device)
 
-    g = np.linspace(-1.45, 1.45, grid_res, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
-    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
-    step = (g[-1] - g[0]) / (grid_res - 1)
-
     qa_report: dict[str, Any] = {}
     metrics_report: dict[str, Any] = {}
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -449,8 +475,19 @@ def run_full_eval_suite(
         b_norm = raw.copy()
         b_norm.vertices = (raw.vertices - centroid) / radius
 
-        b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, n_bone_pts)
-        b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
+        # OST-056: Isotropic bbox-centered padded grid to prevent tail-tip clipping
+        b_center = 0.5 * (b_norm.bounds[0] + b_norm.bounds[1])
+        half_span = float((b_norm.bounds[1] - b_norm.bounds[0]).max()) * 0.5 + 0.45
+        gx = np.linspace(b_center[0] - half_span, b_center[0] + half_span, grid_res, dtype=np.float32)
+        gy = np.linspace(b_center[1] - half_span, b_center[1] + half_span, grid_res, dtype=np.float32)
+        gz = np.linspace(b_center[2] - half_span, b_center[2] + half_span, grid_res, dtype=np.float32)
+        xx, yy, zz = np.meshgrid(gx, gy, gz, indexing="ij")
+        grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+        step = (2.0 * half_span) / (grid_res - 1)
+        g_min = np.array([gx[0], gy[0], gz[0]], dtype=np.float64)
+        g_max = np.array([gx[-1], gy[-1], gz[-1]], dtype=np.float64)
+
+        b_pts, b_nrm = sample_bone_points(b_norm, n_bone_pts, mode=bone_sampling)
         bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
         clade_id = torch.tensor([CLADE_TO_ID[spec["clade"]]], dtype=torch.long, device=device)
         trait_ids = torch.tensor([encode_traits(spec["traits"])], dtype=torch.long, device=device)
@@ -482,11 +519,15 @@ def run_full_eval_suite(
         hollow_air = binary_fill_holes(inside) & (~inside)
         if np.any(hollow_air):
             sdf_grid = np.where(hollow_air, -np.maximum(np.abs(sdf_grid), 0.01), sdf_grid)
-        verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
-        verts = verts * step + g[0]
+        pad_val = float(max(sdf_grid.max(), 0.05))
+        sdf_padded = np.pad(sdf_grid, 1, mode="constant", constant_values=pad_val)
+        verts, faces, _, _ = marching_cubes(sdf_padded, level=0.0)
+        verts = (verts - 1.0) * step + g_min.astype(np.float32)
         skin = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
         if prune_islands:
             skin = prune_floating_islands(skin, min_vol_frac=0.01)
+        if taubin_iters > 0:
+            trimesh.smoothing.filter_taubin(skin, lamb=0.5, nu=-0.53, iterations=taubin_iters)
 
         skin.export(out_dir / f"{spec['slug']}_skin.ply")
         render_overview_png(b_norm, skin, out_dir / f"ost047_{spec['slug']}_overview.png", spec["label"], spec["palette"])
@@ -513,6 +554,8 @@ def run_full_eval_suite(
             anterior_mask=ant_mask,
             before_vol=b_vol if spec["slug"] in ("trex", "mammuthus") else None,
             after_vol=a_vol if spec["slug"] in ("trex", "mammuthus") else None,
+            grid_min=g_min,
+            grid_max=g_max,
         )
         metrics_report[spec["slug"]] = compute_mesh_metrics(b_norm, skin)
         print(f"[{spec['slug']}] QA={qa_report[spec['slug']]['overall_status']} | faces={len(skin.faces)} | wt={skin.is_watertight}")
@@ -534,6 +577,8 @@ def main() -> None:
     parser.add_argument("--n-bone-pts", type=int, default=4096)
     parser.add_argument("--prune-islands", action="store_true")
     parser.add_argument("--smooth-sdf-sigma", type=float, default=0.0)
+    parser.add_argument("--taubin-iters", type=int, default=0)
+    parser.add_argument("--bone-sampling", choices=["uniform", "curvature"], default="uniform")
     args = parser.parse_args()
     run_full_eval_suite(
         ckpt_path=args.ckpt,
@@ -543,6 +588,8 @@ def main() -> None:
         n_bone_pts=args.n_bone_pts,
         prune_islands=args.prune_islands,
         smooth_sdf_sigma=args.smooth_sdf_sigma,
+        taubin_iters=args.taubin_iters,
+        bone_sampling=args.bone_sampling,
     )
 
 

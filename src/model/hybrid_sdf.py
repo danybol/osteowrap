@@ -36,6 +36,7 @@ class HybridHullEikonalSDF(nn.Module):
         z_dim: int = 16,
         min_thickness: float = 0.015,
         max_thickness: float = 0.65,
+        bridged_grid_res: int = 80,
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
@@ -43,6 +44,7 @@ class HybridHullEikonalSDF(nn.Module):
         self.z_dim = z_dim
         self.min_thickness = min_thickness
         self.max_thickness = max_thickness
+        self.bridged_grid_res = bridged_grid_res
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(d_model=d_model, num_anchors=num_tokens)
         self.clade_embed = nn.Embedding(num_clades, d_model)
@@ -215,7 +217,9 @@ class HybridHullEikonalSDF(nn.Module):
 
         z_tok = self.z_proj(z).unsqueeze(1)
         tokens = self.encoder(torch.cat([z_tok, c_tok.unsqueeze(1), r_tok, sc_tok, pres_tok, phys_tok, t_toks, b_tok], dim=1))
-        bridged_vol = precompute_bridged_volume_rms(b_xyz_rms, grid_res=80, close_radius=0.33, flood_fill=True)
+        bridged_vol = precompute_bridged_volume_rms(
+            b_xyz_rms, grid_res=self.bridged_grid_res, close_radius=0.33, flood_fill=True
+        )
         return {
             "centroid": centroid,
             "rms": rms,
@@ -243,7 +247,7 @@ class HybridHullEikonalSDF(nn.Module):
         bridged_sdf = compute_bridged_sdf_rms(
             ctx["b_xyz_rms"],
             q_rms,
-            grid_res=80,
+            grid_res=self.bridged_grid_res,
             close_radius=0.33,
             flood_fill=True,
             precomputed=ctx.get("bridged_vol"),

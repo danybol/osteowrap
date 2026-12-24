@@ -96,3 +96,24 @@ def alpha_void_prior_loss(
         return alpha.sum() * 0.0
     return (((1.0 - alpha) ** 2) * void_w).sum() / denom
 
+
+def focal_bce_with_logits(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    pos_weight: float = 35.0,
+    gamma: float = 2.0,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """OST-061: Focal BCE with positive-class weighting for imbalanced protrusion exposure."""
+    pw = torch.tensor([pos_weight], device=logits.device, dtype=logits.dtype)
+    bce = F.binary_cross_entropy_with_logits(logits, targets, pos_weight=pw, reduction="none")
+    if gamma > 0.0:
+        p = torch.sigmoid(logits)
+        pt = torch.where(targets > 0.5, p, 1.0 - p)
+        bce = bce * ((1.0 - pt).clamp(min=1e-4) ** gamma)
+    if mask is not None:
+        m = mask.to(bce.dtype)
+        return (bce * m).sum() / m.sum().clamp(min=1.0)
+    return bce.mean()
+
+

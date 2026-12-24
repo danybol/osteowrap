@@ -275,7 +275,14 @@ def check_cavity_bridging(
     h_ax = 0 if ext[0] >= ext[1] else 1
     h_min = float(b_v[:, h_ax].min())
     lo, hi = h_min + 0.28 * float(ext[h_ax]), h_min + 0.78 * float(ext[h_ax])
-    torso_v = b_v[(b_v[:, h_ax] >= lo) & (b_v[:, h_ax] <= hi)]
+    z_min = float(b_v[:, 2].min())
+    z_ext = float(ext[2])
+    torso_mask = (b_v[:, h_ax] >= lo) & (b_v[:, h_ax] <= hi)
+    if z_ext > 1e-6:
+        upper_mask = torso_mask & (b_v[:, 2] >= z_min + 0.35 * z_ext)
+        torso_v = b_v[upper_mask] if np.sum(upper_mask) >= 8 else b_v[torso_mask]
+    else:
+        torso_v = b_v[torso_mask]
     if len(torso_v) < 8:
         torso_v = b_v
 
@@ -353,6 +360,76 @@ def check_cavity_bridging(
     }
 
 
+def check_z_banding(skin: trimesh.Trimesh) -> dict[str, Any]:
+    """(7) OST-063: Directional Z-vs-XY normal variation ratio & horizontal slice terracing detector."""
+    if len(skin.faces) < 8 or len(skin.face_adjacency) == 0:
+        return {"z_vs_xy_ratio": 1.0, "z_step_frac": 0.0, "status": "FAIL"}
+
+    comps = skin.split(only_watertight=False)
+    mesh = max(comps, key=lambda m: len(m.faces)) if len(comps) > 1 else skin
+    adj = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    nrms = np.asarray(mesh.face_normals, dtype=np.float64)
+    if len(adj) == 0:
+        return {"z_vs_xy_ratio": 1.0, "z_step_frac": 0.0, "status": "FAIL"}
+
+    dn = nrms[adj[:, 0]] - nrms[adj[:, 1]]
+    dz_rms = float(np.sqrt(np.mean(dn[:, 2] ** 2)))
+    dxy_rms = float(np.sqrt(np.mean(0.5 * (dn[:, 0] ** 2 + dn[:, 1] ** 2))))
+    ratio = float(dz_rms / max(dxy_rms, 1e-8))
+
+    nz_abs = np.abs(nrms[:, 2])
+    z_step_frac = float(np.mean((nz_abs < 0.08) | (nz_abs > 0.96)))
+
+    status = _gate(
+        ratio,
+        pass_ok=(0.65 <= ratio <= 1.35 and z_step_frac <= 0.30),
+        warn_ok=(0.50 <= ratio <= 1.60 and z_step_frac <= 0.45),
+    )
+    return {
+        "z_vs_xy_ratio": round(ratio, 4),
+        "z_step_frac": round(z_step_frac, 4),
+        "status": status,
+    }
+
+
+def check_boundary_clip(
+    skin: trimesh.Trimesh,
+    grid_min: np.ndarray | float | None = None,
+    grid_max: np.ndarray | float | None = None,
+    tol: float = 0.015,
+) -> dict[str, Any]:
+    """(8) OST-063: Volume-boundary contact (tail-tip clipping) & watertightness check."""
+    if len(skin.vertices) == 0 or len(skin.faces) == 0:
+        return {"is_watertight": False, "clipped_vert_pct": 100.0, "min_clearance": 0.0, "status": "FAIL"}
+
+    wt = bool(skin.is_watertight)
+    verts = np.asarray(skin.vertices, dtype=np.float64)
+    clipped_pct = 0.0
+    min_clear = None
+    if grid_min is not None and grid_max is not None:
+        gmin = np.broadcast_to(np.asarray(grid_min, dtype=np.float64), (1, 3))
+        gmax = np.broadcast_to(np.asarray(grid_max, dtype=np.float64), (1, 3))
+        d_lo = verts - gmin
+        d_hi = gmax - verts
+        min_clear = float(min(d_lo.min(), d_hi.min()))
+        clipped = np.any((d_lo <= tol) | (d_hi <= tol), axis=1)
+        clipped_pct = float(np.mean(clipped) * 100.0)
+
+    status = _gate(
+        clipped_pct,
+        pass_ok=(wt and clipped_pct == 0.0),
+        warn_ok=(wt and clipped_pct <= 0.5),
+    )
+    out: dict[str, Any] = {
+        "is_watertight": wt,
+        "clipped_vert_pct": round(clipped_pct, 4),
+        "status": status,
+    }
+    if min_clear is not None:
+        out["min_clearance"] = round(min_clear, 4)
+    return out
+
+
 def run_qa_for_specimen(
     bone: trimesh.Trimesh,
     skin: trimesh.Trimesh,
@@ -367,8 +444,10 @@ def run_qa_for_specimen(
     q_pts: np.ndarray | None = None,
     q_sdf: np.ndarray | None = None,
     pred_q_sdf: np.ndarray | None = None,
+    grid_min: np.ndarray | float | None = None,
+    grid_max: np.ndarray | float | None = None,
 ) -> dict[str, Any]:
-    """Run all OST-052 + OST-055 QA checks and compute an overall PASS/WARN/FAIL verdict."""
+    """Run all OST-052 + OST-055 + OST-063 QA checks and compute an overall PASS/WARN/FAIL verdict."""
     c1 = check_connected_components(skin)
     c2 = check_surface_roughness(skin)
     c5 = check_orientation_and_aspect(bone, skin)
@@ -380,12 +459,16 @@ def run_qa_for_specimen(
         q_sdf=q_sdf,
         pred_q_sdf=pred_q_sdf,
     )
+    c7 = check_z_banding(skin)
+    c8 = check_boundary_clip(skin, grid_min=grid_min, grid_max=grid_max)
 
     checks: dict[str, Any] = {
         "connected_components": c1,
         "surface_roughness": c2,
         "orientation_aspect": c5,
         "cavity_bridging": c6,
+        "z_banding": c7,
+        "boundary_clip": c8,
     }
 
     if model is not None and ctx is not None and device is not None:
@@ -409,17 +492,19 @@ def run_qa_for_specimen(
 
 
 def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
-    """Format multi-specimen OST-052/055 QA report as a concise Markdown table."""
+    """Format multi-specimen OST-052/055/063 QA report as a concise Markdown table."""
     lines = [
-        "# OST-052 / OST-055 Automated Mesh & Field QA Report",
+        "# OST-052 / OST-055 / OST-063 Automated Mesh & Field QA Report",
         "",
-        "| Target | Overall | Components (Island %) | Laplacian Energy | Normal Var (rad) | alpha Grad RMS | p_exp Ant / Global | Axis Cos | Torso Fill / Deep-Cav FN |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Target | Overall | Components | Laplacian Energy | Z/XY Banding | Boundary Clip | alpha Grad | p_exp Ant/Glob | Axis Cos | Torso Fill / Deep-Cav FN |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for name, res in report.items():
         ch = res["checks"]
         cc = ch["connected_components"]
         sr = ch["surface_roughness"]
+        zb = ch.get("z_banding", {})
+        bc = ch.get("boundary_clip", {})
         oa = ch["orientation_aspect"]
         cb = ch.get("cavity_bridging", {})
         al = ch.get("alpha_smoothness", {})
@@ -435,11 +520,13 @@ def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
             if cb
             else "-"
         )
+        zb_str = f"{zb.get('z_vs_xy_ratio', '-')} [{zb.get('status', '-')}]" if zb else "-"
+        bc_str = f"wt={bc.get('is_watertight', '-')} ({bc.get('clipped_vert_pct', '-')}%) [{bc.get('status', '-')}]" if bc else "-"
         lines.append(
             f"| {name} | **{res['overall_status']}** | "
-            f"{cc['num_components']} ({cc['floating_island_vol_pct']}%) [{cc['status']}] | "
+            f"{cc['num_components']} [{cc['status']}] | "
             f"{sr['laplacian_energy_mean']} [{sr['status']}] | "
-            f"{sr['normal_var_mean_rad']} | "
+            f"{zb_str} | {bc_str} | "
             f"{al_str} | {ex_str} | "
             f"{oa['axis_cos_sim']} [{oa['status']}] | "
             f"{cb_str} |"

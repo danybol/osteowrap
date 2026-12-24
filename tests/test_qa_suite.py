@@ -132,3 +132,40 @@ def test_ost055_cavity_bridging_gate() -> None:
     assert cb_gt["fn_source"] == "gt_sdf"
     assert cb_gt["deep_cavity_fn"] == 0.0
 
+
+def test_ost063_z_banding_and_boundary_clip() -> None:
+    from src.eval.qa_suite import check_boundary_clip, check_z_banding
+
+    sphere = trimesh.creation.icosphere(subdivisions=3, radius=0.8)
+    zb = check_z_banding(sphere)
+    assert 0.65 <= zb["z_vs_xy_ratio"] <= 1.35
+    assert zb["status"] == "PASS"
+
+    # Inside padded bounds -> PASS
+    bc_ok = check_boundary_clip(sphere, grid_min=-1.5, grid_max=1.5)
+    assert bc_ok["is_watertight"] is True
+    assert bc_ok["clipped_vert_pct"] == 0.0
+    assert bc_ok["status"] == "PASS"
+
+    # Touching boundary -> FAIL
+    bc_clip = check_boundary_clip(sphere, grid_min=-0.8, grid_max=0.8)
+    assert bc_clip["clipped_vert_pct"] > 0.0
+    assert bc_clip["status"] == "FAIL"
+
+
+def test_ost057_and_ost061_sampling_and_focal_loss() -> None:
+    from src.eval.eval_png_suite import sample_bone_points
+    from src.model.losses import focal_bce_with_logits
+
+    mesh = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    pts_u, nrm_u = sample_bone_points(mesh, 128, mode="uniform")
+    pts_c, nrm_c = sample_bone_points(mesh, 128, mode="curvature")
+    assert pts_u.shape == (128, 3) and nrm_u.shape == (128, 3)
+    assert pts_c.shape == (128, 3) and nrm_c.shape == (128, 3)
+
+    logits = torch.tensor([[0.0, -2.0, 2.0]], dtype=torch.float32)
+    targets = torch.tensor([[1.0, 0.0, 1.0]], dtype=torch.float32)
+    loss = focal_bce_with_logits(logits, targets, pos_weight=35.0, gamma=2.0)
+    assert torch.isfinite(loss) and float(loss) > 0.0
+
+

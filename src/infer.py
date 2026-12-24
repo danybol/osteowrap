@@ -86,8 +86,12 @@ def infer_mesh(
     model.load_state_dict(state["model_state_dict"])
     model.eval()
 
-    grid = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(grid, grid, grid, indexing="ij")
+    b_center = 0.5 * (b_norm.bounds[0] + b_norm.bounds[1])
+    half_span = float((b_norm.bounds[1] - b_norm.bounds[0]).max()) * 0.5 + 0.45
+    gx = np.linspace(b_center[0] - half_span, b_center[0] + half_span, grid_res, dtype=np.float32)
+    gy = np.linspace(b_center[1] - half_span, b_center[1] + half_span, grid_res, dtype=np.float32)
+    gz = np.linspace(b_center[2] - half_span, b_center[2] + half_span, grid_res, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(gx, gy, gz, indexing="ij")
     pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
 
     preds = []
@@ -114,9 +118,11 @@ def infer_mesh(
         raise RuntimeError(
             f"Predicted SDF grid does not cross 0.0 (range [{sdf_grid.min():.4f}, {sdf_grid.max():.4f}])."
         )
-    verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
-    step = (grid[-1] - grid[0]) / (grid_res - 1)
-    verts_norm = verts * step + grid[0]
+    pad_val = float(max(sdf_grid.max(), 0.05))
+    sdf_padded = np.pad(sdf_grid, 1, mode="constant", constant_values=pad_val)
+    verts, faces, _, _ = marching_cubes(sdf_padded, level=0.0)
+    step = (2.0 * half_span) / (grid_res - 1)
+    verts_norm = (verts - 1.0) * step + np.array([gx[0], gy[0], gz[0]], dtype=np.float32)
     verts_world = verts_norm * radius + centroid
 
     env_mesh = trimesh.Trimesh(vertices=verts_world, faces=faces, process=True)

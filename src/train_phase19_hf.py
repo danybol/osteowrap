@@ -26,7 +26,7 @@ import numpy as np
 from skimage.measure import marching_cubes
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from src.data.build_dataset import synthetic_crop_specimen
 from src.data.traits import REGION_TO_ID
@@ -39,6 +39,7 @@ from src.model.losses import (
     chamfer_distance,
     clamped_sdf_loss,
     eikonal_loss,
+    focal_bce_with_logits,
     kl_divergence_gaussians,
 )
 
@@ -178,10 +179,22 @@ def train_cvae_sdf(
     lr: float,
     smoke_test: bool,
     hybrid: bool = False,
+    num_freqs: int = 4,
+    bridged_grid_res: int = 80,
+    smooth_w: float = 0.15,
+    alpha_smooth_w: float = 0.05,
+    void_w: float = 0.10,
+    exp_pos_weight: float = 35.0,
+    exp_focal_gamma: float = 2.0,
+    exp_loss_w: float = 0.12,
 ):
-    model = HybridHullEikonalSDF().to(device) if hybrid else CVAEEikonalSDF().to(device)
+    model = (
+        HybridHullEikonalSDF(num_freqs=num_freqs, bridged_grid_res=bridged_grid_res).to(device)
+        if hybrid
+        else CVAEEikonalSDF(num_freqs=num_freqs).to(device)
+    )
     arch_label = "hybrid_sdf" if hybrid else "cvae_sdf"
-    print(f"Arch={arch_label} | Params={model.count_parameters():,}")
+    print(f"Arch={arch_label} | Params={model.count_parameters():,} | num_freqs={num_freqs} | bridged_res={bridged_grid_res}")
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
@@ -274,10 +287,10 @@ def train_cvae_sdf(
                 taylor_pred = pred_sdf + (grads * (q_pert - q_sub)).sum(dim=-1)
                 l_sdf_smooth = (((pred_sdf_pert - taylor_pred) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
                 l_alpha_smooth = (((ctx["alpha"] - aux_pert["alpha"]) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
-                loss = loss + 0.15 * l_sdf_smooth + 0.05 * l_alpha_smooth
+                loss = loss + smooth_w * l_sdf_smooth + alpha_smooth_w * l_alpha_smooth
 
             # OST-054: Soft prior encouraging alpha(q) -> 1.0 (bridged_sdf) in deep interior voids
-            if hybrid and "min_bone_dist" in ctx and "bridged_sdf" in ctx:
+            if hybrid and void_w > 0.0 and "min_bone_dist" in ctx and "bridged_sdf" in ctx:
                 l_alpha_void = alpha_void_prior_loss(
                     ctx["alpha"],
                     ctx["min_bone_dist"],
@@ -285,9 +298,9 @@ def train_cvae_sdf(
                     is_exposed=q_exposed[:, idx].to(device),
                     loss_mask=loss_mask,
                 )
-                loss = loss + 0.08 * l_alpha_void
+                loss = loss + void_w * l_alpha_void
 
-            # OST-039 & OST-051: Masked Density/Material loss + pos-weighted near-bone is_exposed BCE
+            # OST-039 & OST-051 & OST-061: Masked Density/Material loss + focal pos-weighted near-bone is_exposed
             if hybrid and "pred_density" in ctx:
                 m_dens = (has_density_gt.to(device).unsqueeze(1) & loss_mask).float()
                 if m_dens.sum() > 0:
@@ -297,15 +310,16 @@ def train_cvae_sdf(
                     l_mat = (F.cross_entropy(ctx["pred_material_logits"].transpose(1, 2), mat_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
                     loss = loss + 0.05 * l_dens + 0.02 * l_mat
                 exp_tgt = q_exposed[:, idx].to(device)
-                # Focus exposure supervision near bone/surface & upweight positive exposed protrusions (OST-051)
                 near_bone = (torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values <= 0.12) | (exp_tgt > 0.5)
                 m_exp = (loss_mask & near_bone).float()
-                pos_w = torch.tensor([12.0], device=device, dtype=exp_tgt.dtype)
-                l_exp = (
-                    F.binary_cross_entropy_with_logits(ctx["pred_exposed_logits"], exp_tgt, pos_weight=pos_w, reduction="none")
-                    * m_exp
-                ).sum() / m_exp.sum().clamp(min=1.0)
-                loss = loss + 0.06 * l_exp
+                l_exp = focal_bce_with_logits(
+                    ctx["pred_exposed_logits"],
+                    exp_tgt,
+                    pos_weight=exp_pos_weight,
+                    gamma=exp_focal_gamma,
+                    mask=m_exp,
+                )
+                loss = loss + exp_loss_w * l_exp
 
             if not torch.isfinite(loss):
                 opt.zero_grad()
@@ -487,6 +501,16 @@ def main() -> None:
     parser.add_argument("--hull-subdiv", type=int, default=5)
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--full-pool", action="store_true", help="Train on train+val combined (including Crocodylia/Aves) and save as -final.pt")
+    parser.add_argument("--num-freqs", type=int, default=4)
+    parser.add_argument("--bridged-grid-res", type=int, default=80)
+    parser.add_argument("--smooth-w", type=float, default=0.15)
+    parser.add_argument("--alpha-smooth-w", type=float, default=0.05)
+    parser.add_argument("--void-w", type=float, default=0.10)
+    parser.add_argument("--exp-pos-weight", type=float, default=35.0)
+    parser.add_argument("--exp-focal-gamma", type=float, default=2.0)
+    parser.add_argument("--exp-loss-w", type=float, default=0.12)
+    parser.add_argument("--oversample-large", action="store_true", help="Oversample large-bodied / quadruped specimens 2.5x")
+    parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
 
@@ -506,27 +530,64 @@ def main() -> None:
     if args.full_pool and not args.smoke_test:
         train_ds.files = sorted(list((ds_dir / "train").glob("*.npz")) + list((ds_dir / "val").glob("*.npz")))
         print(f"[full-pool] Combined train+val: {len(train_ds.files)} specimens")
-    train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), shuffle=True)
+
+    if args.oversample_large and len(train_ds.files) > 0:
+        weights = []
+        for fpath in train_ds.files:
+            w = 1.0
+            with np.load(fpath) as d:
+                cid = int(d["clade_id"]) if "clade_id" in d else 0
+                has_sc = bool(d["has_physical_scale"]) if "has_physical_scale" in d else False
+                log_sc = float(d["log_physical_scale"]) if "log_physical_scale" in d else 0.0
+                if cid in (2, 5, 6) or (has_sc and log_sc > 0.0):
+                    w = 2.5
+            weights.append(w)
+        sampler = WeightedRandomSampler(weights, num_samples=len(weights), replacement=True)
+        train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), sampler=sampler)
+        print(f"[oversample-large] Weighted {sum(w > 1.0 for w in weights)}/{len(weights)} specimens at 2.5x")
+    else:
+        train_loader = DataLoader(train_ds, batch_size=min(args.batch_size, len(train_ds)), shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=1, shuffle=False)
 
     t0 = time.time()
     epochs = 20 if args.smoke_test else args.epochs
+    model_kwargs = {"num_freqs": args.num_freqs}
     if args.arch == "cvae_sdf":
-        model, best_val = train_cvae_sdf(train_loader, val_loader, device, epochs, args.lr, args.smoke_test, hybrid=False)
+        model, best_val = train_cvae_sdf(
+            train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
+            hybrid=False, num_freqs=args.num_freqs,
+        )
         prefix = "osteowrap-cvae-sdf"
     elif args.arch == "hybrid_sdf":
-        model, best_val = train_cvae_sdf(train_loader, val_loader, device, epochs, args.lr, args.smoke_test, hybrid=True)
+        model_kwargs["bridged_grid_res"] = args.bridged_grid_res
+        model, best_val = train_cvae_sdf(
+            train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
+            hybrid=True, num_freqs=args.num_freqs, bridged_grid_res=args.bridged_grid_res,
+            smooth_w=args.smooth_w, alpha_smooth_w=args.alpha_smooth_w, void_w=args.void_w,
+            exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
+        )
         prefix = "osteowrap-hybrid-sdf"
     else:
         model, best_val = train_hull_flow(train_loader, val_loader, device, epochs, args.lr, args.smoke_test)
         prefix = "osteowrap-hull-flow"
+        model_kwargs = {}
 
     elapsed = time.time() - t0
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_name = f"{prefix}-smoke.pt" if args.smoke_test else (f"{prefix}-final.pt" if args.full_pool else f"{prefix}-mvp.pt")
+    base_name = f"{prefix}-smoke" if args.smoke_test else (f"{prefix}-final" if args.full_pool else f"{prefix}-mvp")
+    ckpt_name = f"{base_name}{args.ckpt_suffix}.pt"
     ckpt_path = out_dir / ckpt_name
-    torch.save({"model_state_dict": model.state_dict(), "arch": args.arch, "best_val": best_val, "full_pool": args.full_pool}, ckpt_path)
+    torch.save(
+        {
+            "model_state_dict": model.state_dict(),
+            "model_kwargs": model_kwargs,
+            "arch": args.arch,
+            "best_val": best_val,
+            "full_pool": args.full_pool,
+        },
+        ckpt_path,
+    )
     print(f"Saved {ckpt_path} | best_val={best_val:.5f} | time={elapsed:.1f}s")
 
     hf_token = os.environ.get("HF_TOKEN")
