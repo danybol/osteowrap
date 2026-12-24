@@ -55,3 +55,37 @@ def test_hybrid_stop_grad_exposure() -> None:
     sdf.sum().backward()
     for p in model.exposed_head.parameters():
         assert p.grad is None or float(p.grad.abs().max()) == 0.0
+
+
+def test_external_p_exposed_wiring() -> None:
+    from src.eval.eval_png_suite import _predict_external_exposure, _prepare_exposure_ctx
+
+    sdf_model = HybridHullEikonalSDF(d_model=64, nhead=4, num_encoder_layers=1, num_decoder_layers=1, bridged_grid_res=24)
+    exp_model = StandaloneBoneExposureNet(d_model=32)
+    sdf_model.eval()
+    exp_model.eval()
+
+    b_pts = torch.randn(1, 128, 3)
+    b_nrm = torch.nn.functional.normalize(b_pts, dim=-1)
+    bone = torch.cat([b_pts, b_nrm], dim=-1)
+    q = torch.randn(1, 32, 3)
+    cid = torch.zeros(1, dtype=torch.long)
+    rid = torch.zeros(1, dtype=torch.long)
+
+    with torch.no_grad():
+        ctx = sdf_model.encode_context(bone, clade_ids=cid, body_region_ids=rid, sample_z=False)
+        exp_ctx = _prepare_exposure_ctx(b_pts, b_nrm, cid, rid)
+        p_ext = _predict_external_exposure(exp_model, exp_ctx, q)
+        assert p_ext.shape == (1, 32)
+        assert float(p_ext.min()) >= 0.0 and float(p_ext.max()) <= 1.0
+
+        sdf_ext, aux_ext = sdf_model.decode_queries(
+            ctx, q, use_exposure_floor=True, return_aux=True, external_p_exposed=p_ext
+        )
+        sdf_zero = sdf_model.decode_queries(
+            ctx, q, use_exposure_floor=True, external_p_exposed=torch.zeros_like(p_ext)
+        )
+        assert sdf_ext.shape == (1, 32)
+        assert torch.isfinite(sdf_ext).all()
+        assert not torch.allclose(sdf_ext, sdf_zero)
+

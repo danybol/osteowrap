@@ -19,7 +19,9 @@ from skimage.measure import marching_cubes
 import torch
 import trimesh
 
-from src.data.traits import GENUS_TRAIT_PRIORS, encode_traits
+from src.data.traits import GENUS_TRAIT_PRIORS, REGION_TO_ID, encode_traits
+from src.model.exposure_baselines import StandaloneBoneExposureNet
+from src.model.geometry import compute_bridged_sdf_rms, normalize_by_rms, precompute_bridged_volume_rms
 from src.model.hybrid_sdf import HybridHullEikonalSDF
 from src.model.transformer import CLADE_TO_ID
 from src.visualize import _compute_textured_skin
@@ -182,6 +184,53 @@ def compute_mesh_metrics(bone: trimesh.Trimesh, skin: trimesh.Trimesh) -> dict[s
     }
 
 
+def _prepare_exposure_ctx(
+    bone_pts: torch.Tensor,
+    bone_nrm: torch.Tensor,
+    clade_id: torch.Tensor,
+    region_id: torch.Tensor,
+) -> dict[str, Any]:
+    cent = bone_pts.mean(dim=1, keepdim=True)
+    rms = torch.sqrt(((bone_pts - cent) ** 2).sum(dim=-1).mean(dim=1, keepdim=True)).unsqueeze(-1).clamp(min=1e-4)
+    b_rms = normalize_by_rms(bone_pts, cent, rms)
+    bvol = precompute_bridged_volume_rms(b_rms, grid_res=64, close_radius=0.33, flood_fill=True)
+    return {
+        "bone_pts": bone_pts,
+        "bone_nrm": bone_nrm,
+        "clade_id": clade_id,
+        "region_id": region_id,
+        "cent": cent,
+        "rms": rms,
+        "b_rms": b_rms,
+        "bvol": bvol,
+    }
+
+
+def _predict_external_exposure(
+    exposure_model: StandaloneBoneExposureNet,
+    exp_ctx: dict[str, Any],
+    query_pts: torch.Tensor,
+) -> torch.Tensor:
+    q_rms = normalize_by_rms(query_pts, exp_ctx["cent"], exp_ctx["rms"])
+    bsdf = compute_bridged_sdf_rms(
+        exp_ctx["b_rms"],
+        q_rms,
+        grid_res=64,
+        close_radius=0.33,
+        flood_fill=True,
+        precomputed=exp_ctx["bvol"],
+    )
+    ql, _ = exposure_model.forward_queries(
+        exp_ctx["bone_pts"],
+        exp_ctx["bone_nrm"],
+        query_pts,
+        clade_ids=exp_ctx["clade_id"],
+        region_ids=exp_ctx["region_id"],
+        bridged_sdf=bsdf,
+    )
+    return torch.sigmoid(ql)
+
+
 def _local_mc(
     model: HybridHullEikonalSDF,
     ctx: dict[str, torch.Tensor],
@@ -190,6 +239,8 @@ def _local_mc(
     half_span: float,
     grid_res: int = 128,
     use_exposure_floor: bool = True,
+    exposure_model: StandaloneBoneExposureNet | None = None,
+    exp_ctx: dict[str, Any] | None = None,
 ) -> trimesh.Trimesh | None:
     gx = np.linspace(center[0] - half_span, center[0] + half_span, grid_res, dtype=np.float32)
     gy = np.linspace(center[1] - half_span, center[1] + half_span, grid_res, dtype=np.float32)
@@ -198,9 +249,22 @@ def _local_mc(
     pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
     preds = []
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
-        for i in range(0, len(pts), 65536):
-            chunk = torch.from_numpy(pts[i : i + 65536]).unsqueeze(0).to(device)
-            p = model.decode_queries(ctx, chunk, use_exposure_floor=use_exposure_floor).squeeze(0).float().cpu().numpy()
+        for i in range(0, len(pts), 32768):
+            chunk = torch.from_numpy(pts[i : i + 32768]).unsqueeze(0).to(device)
+            ext_p = (
+                _predict_external_exposure(exposure_model, exp_ctx, chunk)
+                if (use_exposure_floor and exposure_model is not None and exp_ctx is not None)
+                else None
+            )
+            p = (
+                model.decode_queries(
+                    ctx, chunk, use_exposure_floor=use_exposure_floor, external_p_exposed=ext_p
+                )
+                .squeeze(0)
+                .float()
+                .cpu()
+                .numpy()
+            )
             preds.append(p)
     grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
     if not (grid.min() < 0.0 < grid.max()):
@@ -217,6 +281,7 @@ def run_ost046_exposure_check(
     trex_path: Path,
     mammoth_path: Path,
     out_dir: Path,
+    exposure_model: StandaloneBoneExposureNet | None = None,
 ) -> dict[str, Any]:
     """OST-046: Before/after visual close-ups of T. rex teeth and Mammuthus tusks for is_exposed floor modulation."""
     cases = [
@@ -244,6 +309,7 @@ def run_ost046_exposure_check(
 
     fig = plt.figure(figsize=(16, 10), facecolor="#0f172a")
     results: dict[str, Any] = {}
+    reg_id = torch.tensor([REGION_TO_ID["full_body"]], dtype=torch.long, device=device)
 
     for row, c in enumerate(cases):
         raw = trimesh.load(c["path"], force="mesh")
@@ -253,16 +319,24 @@ def run_ost046_exposure_check(
         b_norm.vertices = (raw.vertices - centroid) / radius
         b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 8192)
         b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
-        bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
+        b_pts_t = torch.from_numpy(b_pts.astype(np.float32)).unsqueeze(0).to(device)
+        b_nrm_t = torch.from_numpy(b_nrm.astype(np.float32)).unsqueeze(0).to(device)
+        bone_in = torch.cat([b_pts_t, b_nrm_t], dim=-1)
         clade_id = torch.tensor([CLADE_TO_ID[c["clade"]]], dtype=torch.long, device=device)
         trait_ids = torch.tensor([encode_traits(c["traits"])], dtype=torch.long, device=device)
 
         with torch.no_grad():
             ctx = model.encode_context(bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False)
-            _, aux = model.decode_queries(
-                ctx, torch.from_numpy(b_pts.astype(np.float32)).unsqueeze(0).to(device), return_aux=True
+            exp_ctx = (
+                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id)
+                if exposure_model is not None
+                else None
             )
-            p_exp = torch.sigmoid(aux["pred_exposed_logits"]).squeeze(0).cpu().numpy()
+            _, aux = model.decode_queries(ctx, b_pts_t, return_aux=True)
+            if exposure_model is not None and exp_ctx is not None:
+                p_exp = _predict_external_exposure(exposure_model, exp_ctx, b_pts_t).squeeze(0).cpu().numpy()
+            else:
+                p_exp = torch.sigmoid(aux["pred_exposed_logits"]).squeeze(0).cpu().numpy()
             p_den = aux["pred_density"].squeeze(0).cpu().numpy()
 
         # Find anterior/protrusion center: min Y for smithsonian meshes (-Y forward)
@@ -271,14 +345,25 @@ def run_ost046_exposure_check(
         zoom_span = 0.35
 
         m_before = _local_mc(model, ctx, device, zoom_center, zoom_span, grid_res=128, use_exposure_floor=False)
-        m_after = _local_mc(model, ctx, device, zoom_center, zoom_span, grid_res=128, use_exposure_floor=True)
+        m_after = _local_mc(
+            model,
+            ctx,
+            device,
+            zoom_center,
+            zoom_span,
+            grid_res=128,
+            use_exposure_floor=True,
+            exposure_model=exposure_model,
+            exp_ctx=exp_ctx,
+        )
         b_crop = _crop_mesh(_decimate(b_norm, 20000), zoom_center, zoom_span)
 
         ax1 = fig.add_subplot(2, 3, row * 3 + 1, projection="3d", facecolor="#0f172a")
         _plot_panel(ax1, b_crop, _decimate(m_before, 15000) if m_before else None, c["elev"], c["azim"], zoom_center, zoom_span, f"{c['label']}\nBefore (fixed 0.02 floor)")
 
+        after_tag = "Approach B is_exposed" if exposure_model is not None else "OST-039 is_exposed"
         ax2 = fig.add_subplot(2, 3, row * 3 + 2, projection="3d", facecolor="#0f172a")
-        _plot_panel(ax2, b_crop, _decimate(m_after, 15000) if m_after else None, c["elev"], c["azim"], zoom_center, zoom_span, f"{c['label']}\nAfter (OST-039 is_exposed)")
+        _plot_panel(ax2, b_crop, _decimate(m_after, 15000) if m_after else None, c["elev"], c["azim"], zoom_center, zoom_span, f"{c['label']}\nAfter ({after_tag})")
 
         ax3 = fig.add_subplot(2, 3, row * 3 + 3, projection="3d", facecolor="#0f172a")
         local_idx = np.all(np.abs(b_pts - zoom_center[None, :]) <= zoom_span * 1.2, axis=1)
@@ -403,6 +488,7 @@ def run_full_eval_suite(
     smooth_sdf_sigma: float = 0.0,
     taubin_iters: int = 0,
     bone_sampling: str = "uniform",
+    exposure_ckpt_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run OST-047 overviews/closeups + OST-046 exposure + OST-052/055/063 automated QA across all available targets."""
     from scipy.ndimage import gaussian_filter
@@ -421,6 +507,14 @@ def run_full_eval_suite(
         model = HybridHullEikonalSDF(**model_kwargs).to(device)
     model.load_state_dict(state["model_state_dict"])
     model.eval()
+
+    exposure_model: StandaloneBoneExposureNet | None = None
+    if exposure_ckpt_path is not None:
+        exp_state = torch.load(exposure_ckpt_path, map_location=device)
+        exp_kwargs = exp_state.get("model_kwargs", {"d_model": 128})
+        exposure_model = StandaloneBoneExposureNet(**exp_kwargs).to(device)
+        exposure_model.load_state_dict(exp_state["model_state_dict"])
+        exposure_model.eval()
 
     target_specs = [
         {
@@ -468,7 +562,9 @@ def run_full_eval_suite(
     trex_p = targets_dir / "smithsonian_trex.glb"
     mammoth_p = targets_dir / "smithsonian_mammuthus.glb"
     if trex_p.exists() and mammoth_p.exists():
-        ost046_res = run_ost046_exposure_check(model, device, trex_p, mammoth_p, out_dir)
+        ost046_res = run_ost046_exposure_check(
+            model, device, trex_p, mammoth_p, out_dir, exposure_model=exposure_model
+        )
 
     for spec in target_specs:
         mesh_path = targets_dir / spec["file"]
@@ -493,7 +589,9 @@ def run_full_eval_suite(
         g_max = np.array([gx[-1], gy[-1], gz[-1]], dtype=np.float64)
 
         b_pts, b_nrm = sample_bone_points(b_norm, n_bone_pts, mode=bone_sampling)
-        bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
+        b_pts_t = torch.from_numpy(b_pts.astype(np.float32)).unsqueeze(0).to(device)
+        b_nrm_t = torch.from_numpy(b_nrm.astype(np.float32)).unsqueeze(0).to(device)
+        bone_in = torch.cat([b_pts_t, b_nrm_t], dim=-1)
         clade_id = torch.tensor([CLADE_TO_ID[spec["clade"]]], dtype=torch.long, device=device)
         trait_ids = torch.tensor([encode_traits(spec["traits"])], dtype=torch.long, device=device)
 
@@ -506,14 +604,33 @@ def run_full_eval_suite(
                 preservation_state_ids=pres_id,
                 sample_z=False,
             )
+            exp_ctx = (
+                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id)
+                if exposure_model is not None
+                else None
+            )
             preds = []
             for i in range(0, len(grid_pts), 32768):
                 chunk = torch.from_numpy(grid_pts[i : i + 32768]).unsqueeze(0).to(device)
-                preds.append(model.decode_queries(ctx, chunk, use_exposure_floor=True).squeeze(0).float().cpu().numpy())
-            _, aux_b = model.decode_queries(
-                ctx, torch.from_numpy(b_pts.astype(np.float32)).unsqueeze(0).to(device), return_aux=True
-            )
-            p_exp = torch.sigmoid(aux_b["pred_exposed_logits"]).squeeze(0).float().cpu().numpy()
+                ext_p = (
+                    _predict_external_exposure(exposure_model, exp_ctx, chunk)
+                    if (exposure_model is not None and exp_ctx is not None)
+                    else None
+                )
+                preds.append(
+                    model.decode_queries(
+                        ctx, chunk, use_exposure_floor=True, external_p_exposed=ext_p
+                    )
+                    .squeeze(0)
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+            if exposure_model is not None and exp_ctx is not None:
+                p_exp = _predict_external_exposure(exposure_model, exp_ctx, b_pts_t).squeeze(0).float().cpu().numpy()
+            else:
+                _, aux_b = model.decode_queries(ctx, b_pts_t, return_aux=True)
+                p_exp = torch.sigmoid(aux_b["pred_exposed_logits"]).squeeze(0).float().cpu().numpy()
 
         from scipy.ndimage import binary_fill_holes
 
@@ -576,6 +693,7 @@ def run_full_eval_suite(
 def main() -> None:
     parser = argparse.ArgumentParser(description="OST-046, OST-047 & OST-052 Automated PNG & Numerical QA Suite")
     parser.add_argument("--ckpt", type=Path, required=True)
+    parser.add_argument("--exposure-ckpt", type=Path, default=None)
     parser.add_argument("--targets-dir", type=Path, default=Path("data/fossils"))
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/eval_suite"))
     parser.add_argument("--grid-res", type=int, default=128)
@@ -595,6 +713,7 @@ def main() -> None:
         smooth_sdf_sigma=args.smooth_sdf_sigma,
         taubin_iters=args.taubin_iters,
         bone_sampling=args.bone_sampling,
+        exposure_ckpt_path=args.exposure_ckpt,
     )
 
 

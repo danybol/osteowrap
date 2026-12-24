@@ -29,6 +29,7 @@ from src.eval.eval_png_suite import run_full_eval_suite
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--ckpt-name", default="osteowrap-hybrid-sdf-final.pt")
+    parser.add_argument("--exposure-ckpt-name", default=None)
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--run-tag", default="baseline")
@@ -42,6 +43,11 @@ def main() -> None:
 
     token = os.environ.get("HF_TOKEN")
     ckpt_path = Path(hf_hub_download(args.hf_repo, args.ckpt_name, token=token))
+    exp_ckpt_path = (
+        Path(hf_hub_download(args.hf_repo, args.exposure_ckpt_name, token=token))
+        if args.exposure_ckpt_name
+        else None
+    )
     ds_dir = Path(
         snapshot_download(
             repo_id=args.hf_dataset,
@@ -63,6 +69,7 @@ def main() -> None:
         smooth_sdf_sigma=args.smooth_sdf_sigma,
         taubin_iters=args.taubin_iters,
         bone_sampling=args.bone_sampling,
+        exposure_ckpt_path=exp_ckpt_path,
     )
 
     if token:
