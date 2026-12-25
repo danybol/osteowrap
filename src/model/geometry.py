@@ -166,7 +166,7 @@ def compute_torso_core_mask(
             if rid in non_torso_rids:
                 continue
 
-        pts = bone_xyz_rms[i]
+        pts = bone_xyz_rms[i].float()
         pts_c = pts - pts.mean(dim=0, keepdim=True)
         cov = torch.matmul(pts_c.T, pts_c) / max(n - 1, 1)
         _, evecs = torch.linalg.eigh(cov)
@@ -243,9 +243,10 @@ def compute_torso_core_mask(
 
 def _compute_torso_obb(pts_torso: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute 3D-PCA oriented bounding box (mean_xyz, evecs, obb_min, obb_max) for torso points."""
-    mean_xyz = pts_torso.mean(dim=0)
-    c = pts_torso - mean_xyz.unsqueeze(0)
-    cov = torch.matmul(c.T, c) / max(pts_torso.shape[0] - 1, 1)
+    pts_f = pts_torso.float()
+    mean_xyz = pts_f.mean(dim=0)
+    c = pts_f - mean_xyz.unsqueeze(0)
+    cov = torch.matmul(c.T, c) / max(pts_f.shape[0] - 1, 1)
     _, evecs = torch.linalg.eigh(cov)
     q_loc = torch.matmul(c, evecs)
     return mean_xyz, evecs, q_loc.min(dim=0).values, q_loc.max(dim=0).values
@@ -260,10 +261,10 @@ def compute_torso_obb_weight(
     if torso_obb is None:
         return torch.zeros(query_xyz_rms.shape[0], device=query_xyz_rms.device, dtype=query_xyz_rms.dtype)
     mean_xyz, evecs, obb_min, obb_max = torso_obb
-    q_loc = torch.matmul(query_xyz_rms - mean_xyz.unsqueeze(0), evecs)
+    q_loc = torch.matmul(query_xyz_rms.float() - mean_xyz.unsqueeze(0), evecs)
     d_out = torch.clamp(torch.maximum(obb_min.unsqueeze(0) - q_loc, q_loc - obb_max.unsqueeze(0)), min=0.0)
     d_obb = (torch.sqrt((d_out**2).sum(dim=-1) + 1e-12) - 1e-6).clamp(min=0.0)
-    return torch.clamp(1.0 - d_obb / max(falloff, 1e-4), 0.0, 1.0)
+    return torch.clamp(1.0 - d_obb / max(falloff, 1e-4), 0.0, 1.0).to(dtype=query_xyz_rms.dtype)
 
 
 def precompute_bridged_volume_rms(
