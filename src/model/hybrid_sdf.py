@@ -350,7 +350,9 @@ class HybridHullEikonalSDF(nn.Module):
                 n_dot = (dx * nbr_nrm).sum(dim=-1, keepdim=True)
                 raw_f = torch.cat([dx, nbr_nrm, nn_d.unsqueeze(-1), n_dot], dim=-1)
                 knn_feats.append(self.local_knn_mlp(raw_f).max(dim=2).values)
-            q_tok = q_tok + self.local_knn_proj(torch.cat(knn_feats, dim=1))
+            q_tok_local = q_tok + self.local_knn_proj(torch.cat(knn_feats, dim=1))
+        else:
+            q_tok_local = q_tok
 
         alpha = torch.sigmoid(self.alpha_head(q_tok).squeeze(-1))
         exposed_logits = self.exposed_head(q_tok).squeeze(-1)
@@ -359,7 +361,7 @@ class HybridHullEikonalSDF(nn.Module):
 
         min_t: float | torch.Tensor = (1.0 - p_exp_mod) * self.min_thickness if use_exposure_floor else self.min_thickness
         span = self.max_thickness - min_t
-        thickness = min_t + span * torch.sigmoid(self.head(q_tok).squeeze(-1))
+        thickness = min_t + span * torch.sigmoid(self.head(q_tok_local).squeeze(-1))
         if use_exposure_floor:
             alpha = alpha * (1.0 - p_exp_mod)
             if external_p_exposed is not None:
