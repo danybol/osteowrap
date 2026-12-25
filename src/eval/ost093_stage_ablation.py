@@ -134,9 +134,16 @@ def _plot_3d(ax: Any, b_pts: np.ndarray, mesh: trimesh.Trimesh | None, title: st
 
 
 def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt-name", default="osteowrap-hybrid-sdf-final.pt")
+    ap.add_argument("--hf-subpath", default="eval_outputs/ost093_ablation")
+    args = ap.parse_args()
+
     token = os.environ.get("HF_TOKEN")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ckpt = Path(hf_hub_download("Danybol2/osteowrap-mvp", "osteowrap-hybrid-sdf-final.pt", token=token))
+    ckpt = Path(hf_hub_download("Danybol2/osteowrap-mvp", args.ckpt_name, token=token))
     ds_dir = Path(snapshot_download("Danybol2/osteowrap-dataset-full", repo_type="dataset", allow_patterns=["val/*.npz", "train/*.npz"], token=token))
 
     st = torch.load(ckpt, map_location=device)
@@ -145,7 +152,7 @@ def main() -> None:
     model.eval()
 
     grid_res = 96
-    out_dir = Path("outputs/ost093_ablation")
+    out_dir = Path("outputs") / Path(args.hf_subpath).name
     out_dir.mkdir(parents=True, exist_ok=True)
 
     stage_agg: dict[str, list[dict[str, float]]] = {
@@ -302,7 +309,7 @@ def main() -> None:
     plt.close(fig)
 
     if token:
-        HfApi(token=token).upload_folder(folder_path=str(out_dir), path_in_repo="eval_outputs/ost093_ablation", repo_id="Danybol2/osteowrap-mvp")
+        HfApi(token=token).upload_folder(folder_path=str(out_dir), path_in_repo=args.hf_subpath, repo_id="Danybol2/osteowrap-mvp")
 
 
 if __name__ == "__main__":
