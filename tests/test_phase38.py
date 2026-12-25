@@ -62,3 +62,41 @@ def test_ost102_hybrid_sdf_stratified_forward() -> None:
     sdf = model.decode_queries(ctx, q)
     assert sdf.shape == (1, 64)
     assert torch.isfinite(sdf).all()
+
+
+def test_ost103_pe_anneal_zeros_high_freqs_early() -> None:
+    model = HybridHullEikonalSDF(d_model=64, nhead=4, num_encoder_layers=1, num_decoder_layers=1, num_freqs=6)
+    xyz = torch.randn(1, 16, 3)
+    model.set_pe_progress(0.0)
+    pe_early = model._encode_pos(xyz)
+    # Freqs 4 and 5 (last 2*6 = 12 dims) should be zeroed at progress=0.0
+    assert torch.allclose(pe_early[..., -12:], torch.zeros_like(pe_early[..., -12:]))
+    model.set_pe_progress(1.0)
+    pe_late = model._encode_pos(xyz)
+    assert pe_late[..., -12:].abs().max().item() > 0.1
+
+
+def test_ost104_local_knn_bypass_forward_and_grad() -> None:
+    model = HybridHullEikonalSDF(
+        d_model=64,
+        nhead=4,
+        num_encoder_layers=1,
+        num_decoder_layers=1,
+        dim_feedforward=128,
+        num_tokens=128,
+        num_freqs=6,
+        anchor_sampling="stratified",
+        torso_only_bridged=True,
+        gate_thickness_by_alpha=True,
+        use_local_knn_bypass=True,
+        local_knn_k=24,
+    )
+    bone = torch.randn(1, 512, 6)
+    bone[..., 3:] = torch.nn.functional.normalize(bone[..., 3:], dim=-1)
+    ctx = model.encode_context(bone, sample_z=False)
+    q = torch.randn(1, 64, 3, requires_grad=True)
+    sdf = model.decode_queries(ctx, q)
+    assert sdf.shape == (1, 64)
+    sdf.sum().backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+

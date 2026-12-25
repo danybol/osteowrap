@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 
@@ -40,6 +42,8 @@ class HybridHullEikonalSDF(nn.Module):
         gate_thickness_by_alpha: bool = False,
         torso_only_bridged: bool = False,
         anchor_sampling: str = "uniform",
+        use_local_knn_bypass: bool = False,
+        local_knn_k: int = 24,
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
@@ -51,6 +55,9 @@ class HybridHullEikonalSDF(nn.Module):
         self.gate_thickness_by_alpha = gate_thickness_by_alpha
         self.torso_only_bridged = torso_only_bridged
         self.anchor_sampling = anchor_sampling
+        self.use_local_knn_bypass = use_local_knn_bypass
+        self.local_knn_k = local_knn_k
+        self.pe_progress: float = 1.0
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(
             d_model=d_model, num_anchors=num_tokens, anchor_sampling=anchor_sampling
@@ -155,12 +162,33 @@ class HybridHullEikonalSDF(nn.Module):
         nn.init.zeros_(self.bone_exp_proj.weight)
         nn.init.zeros_(self.bone_exp_proj.bias)
 
+        # OST-104: Local high-res kNN geometry bypass from raw bone cloud
+        if use_local_knn_bypass:
+            self.local_knn_mlp = nn.Sequential(
+                nn.Linear(8, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+                nn.Linear(64, d_model),
+            )
+            self.local_knn_proj = nn.Linear(d_model, d_model)
+            nn.init.zeros_(self.local_knn_proj.weight)
+            nn.init.zeros_(self.local_knn_proj.bias)
+
+    def set_pe_progress(self, progress: float) -> None:
+        self.pe_progress = float(max(0.0, min(1.0, progress)))
+
     def _encode_pos(self, xyz: torch.Tensor) -> torch.Tensor:
         feats = [xyz]
+        n_high = max(self.num_freqs - 4, 1)
         for i in range(self.num_freqs):
             freq = (2.0**i) * torch.pi * xyz
-            feats.append(torch.sin(freq))
-            feats.append(torch.cos(freq))
+            if i >= 4 and self.pe_progress < 1.0:
+                alpha_i = max(0.0, min(1.0, (self.pe_progress - 0.25) / 0.40 * n_high - (i - 4)))
+                w_i = 0.5 * (1.0 - math.cos(math.pi * alpha_i))
+            else:
+                w_i = 1.0
+            feats.append(w_i * torch.sin(freq))
+            feats.append(w_i * torch.cos(freq))
         return torch.cat(feats, dim=-1)
 
     def _reparameterize(self, mu: torch.Tensor, logvar: torch.Tensor, deterministic: bool = False) -> torch.Tensor:
@@ -255,6 +283,7 @@ class HybridHullEikonalSDF(nn.Module):
             "centroid": centroid,
             "rms": rms,
             "b_xyz_rms": b_xyz_rms,
+            "b_nrm_rms": bone_xyz_norm[..., 3:],
             "anchor_xyz": anchor_xyz,
             "anchor_frames": anchor_frames,
             "tokens": tokens,
@@ -303,6 +332,25 @@ class HybridHullEikonalSDF(nn.Module):
         else:
             for blk in self.decoder_blocks:
                 q_tok = blk(q_tok, ctx["tokens"])
+
+        if self.use_local_knn_bypass:
+            b_xyz = ctx["b_xyz_rms"]
+            b_nrm = ctx["b_nrm_rms"]
+            k_eff = min(self.local_knn_k, b_xyz.shape[1])
+            q_len = q_rms.shape[1]
+            knn_feats = []
+            for qs in range(0, q_len, 1024):
+                qe = min(qs + 1024, q_len)
+                qc = q_rms[:, qs:qe]
+                d_qb = torch.cdist(qc, b_xyz, p=2)
+                nn_d, nn_i = torch.topk(d_qb, k=k_eff, dim=-1, largest=False)
+                nbr_xyz = b_xyz[b_idx.unsqueeze(-1), nn_i]
+                nbr_nrm = b_nrm[b_idx.unsqueeze(-1), nn_i]
+                dx = qc.unsqueeze(2) - nbr_xyz
+                n_dot = (dx * nbr_nrm).sum(dim=-1, keepdim=True)
+                raw_f = torch.cat([dx, nbr_nrm, nn_d.unsqueeze(-1), n_dot], dim=-1)
+                knn_feats.append(self.local_knn_mlp(raw_f).max(dim=2).values)
+            q_tok = q_tok + self.local_knn_proj(torch.cat(knn_feats, dim=1))
 
         alpha = torch.sigmoid(self.alpha_head(q_tok).squeeze(-1))
         exposed_logits = self.exposed_head(q_tok).squeeze(-1)

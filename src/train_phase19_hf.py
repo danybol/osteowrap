@@ -194,23 +194,34 @@ def train_cvae_sdf(
     gate_thickness_by_alpha: bool = True,
     under_weight: float = 1.0,
     torso_only_bridged: bool = False,
+    num_tokens: int = 512,
+    anchor_sampling: str = "uniform",
+    pe_anneal: bool = False,
+    use_local_knn_bypass: bool = False,
+    local_knn_k: int = 24,
+    roi_query_frac: float = 0.0,
 ):
     model = (
         HybridHullEikonalSDF(
+            num_tokens=num_tokens,
             num_freqs=num_freqs,
             bridged_grid_res=bridged_grid_res,
             min_thickness=min_thickness,
             gate_thickness_by_alpha=gate_thickness_by_alpha,
             torso_only_bridged=torso_only_bridged,
+            anchor_sampling=anchor_sampling,
+            use_local_knn_bypass=use_local_knn_bypass,
+            local_knn_k=local_knn_k,
         ).to(device)
         if hybrid
-        else CVAEEikonalSDF(num_freqs=num_freqs).to(device)
+        else CVAEEikonalSDF(num_freqs=num_freqs, num_tokens=num_tokens).to(device)
     )
     arch_label = "hybrid_sdf" if hybrid else "cvae_sdf"
     print(
-        f"Arch={arch_label} | Params={model.count_parameters():,} | num_freqs={num_freqs} "
-        f"| bridged_res={bridged_grid_res} | min_t={min_thickness} | gate_t={gate_thickness_by_alpha} "
-        f"| under_w={under_weight} | torso_only={torso_only_bridged}"
+        f"Arch={arch_label} | Params={model.count_parameters():,} | num_tokens={num_tokens}({anchor_sampling}) "
+        f"| num_freqs={num_freqs}(anneal={pe_anneal}) | knn_bypass={use_local_knn_bypass}(k={local_knn_k}) "
+        f"| roi_q={roi_query_frac} | bridged_res={bridged_grid_res} | min_t={min_thickness} "
+        f"| gate_t={gate_thickness_by_alpha} | under_w={under_weight} | torso_only={torso_only_bridged}"
     )
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
@@ -222,6 +233,8 @@ def train_cvae_sdf(
 
     for epoch in range(1, epochs + 1):
         model.train()
+        if hybrid and pe_anneal and hasattr(model, "set_pe_progress"):
+            model.set_pe_progress((epoch - 1) / max(epochs - 1, 1))
         total_loss = 0.0
         kl_target = 0.002 if hybrid else 0.005
         kl_w = kl_target * min(1.0, max(0.0, (epoch - 5) / 25.0))
@@ -247,11 +260,36 @@ def train_cvae_sdf(
             has_phys_scale,
         ) in train_loader:
             bone_in = bone_in.to(device)
-            # Subsample 2048 query points per batch for fast Eikonal autograd
-            idx = torch.randperm(q_pts.shape[1])[:2048]
-            q_sub = q_pts[:, idx].to(device).requires_grad_(True)
-            sdf_sub = q_sdf[:, idx].to(device)
-            loss_mask = (~is_crop_bnd[:, idx]).to(device)
+            # Subsample 2048 query points per batch (with optional ROI-weighted peripheral/near-surface sampling)
+            b_sz, n_q = q_pts.shape[:2]
+            n_sub = min(2048, n_q)
+            if roi_query_frac > 0.0:
+                n_roi = int(n_sub * roi_query_frac)
+                idx_list = []
+                for bi in range(b_sz):
+                    r_q = torch.linalg.norm(q_pts[bi], dim=-1)
+                    r_thresh = torch.quantile(r_q, 0.55)
+                    roi_mask = (~is_crop_bnd[bi]) & (q_sdf[bi].abs() <= 0.045) & ((r_q >= r_thresh) | (q_exposed[bi] > 0.25))
+                    roi_pool = torch.nonzero(roi_mask, as_tuple=False).squeeze(-1)
+                    if len(roi_pool) >= n_roi and n_roi > 0:
+                        sel_roi = roi_pool[torch.randperm(len(roi_pool))[:n_roi]]
+                        keep_mask = torch.ones(n_q, dtype=torch.bool)
+                        keep_mask[sel_roi] = False
+                        rest_pool = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
+                        sel_rest = rest_pool[torch.randperm(len(rest_pool))[: n_sub - n_roi]]
+                        idx_list.append(torch.cat([sel_roi, sel_rest], dim=0))
+                    else:
+                        idx_list.append(torch.randperm(n_q)[:n_sub])
+                idx_b = torch.stack(idx_list, dim=0)
+            else:
+                idx_b = torch.randperm(n_q)[:n_sub].unsqueeze(0).expand(b_sz, n_sub)
+            b_range_q = torch.arange(b_sz)[:, None]
+            q_sub = q_pts[b_range_q, idx_b].to(device).requires_grad_(True)
+            sdf_sub = q_sdf[b_range_q, idx_b].to(device)
+            loss_mask = (~is_crop_bnd[b_range_q, idx_b]).to(device)
+            exp_sub = q_exposed[b_range_q, idx_b].to(device)
+            dens_sub = q_density[b_range_q, idx_b].to(device)
+            mat_sub = q_material[b_range_q, idx_b].to(device)
             skin_pts = skin_pts.to(device)
             clade_in, trait_in, region_in, pres_in, scale_mask_in = _apply_dropout(
                 clade_id.to(device),
@@ -326,7 +364,7 @@ def train_cvae_sdf(
                     ctx["alpha"],
                     ctx["min_bone_dist"],
                     ctx["bridged_sdf"],
-                    is_exposed=q_exposed[:, idx].to(device),
+                    is_exposed=exp_sub,
                     loss_mask=loss_mask,
                 )
                 loss = loss + void_w * l_alpha_void
@@ -335,12 +373,12 @@ def train_cvae_sdf(
             if hybrid and "pred_density" in ctx:
                 m_dens = (has_density_gt.to(device).unsqueeze(1) & loss_mask).float()
                 if m_dens.sum() > 0:
-                    d_tgt = q_density[:, idx].to(device)
+                    d_tgt = dens_sub
                     l_dens = (F.smooth_l1_loss(ctx["pred_density"], d_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
-                    mat_tgt = q_material[:, idx].to(device)
+                    mat_tgt = mat_sub
                     l_mat = (F.cross_entropy(ctx["pred_material_logits"].transpose(1, 2), mat_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
                     loss = loss + 0.05 * l_dens + 0.02 * l_mat
-                exp_tgt = q_exposed[:, idx].to(device)
+                exp_tgt = exp_sub
                 bd_sub = torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values
                 m_exp = loss_mask.float()
                 l_exp_bce = focal_bce_with_logits(
@@ -377,6 +415,8 @@ def train_cvae_sdf(
 
         scheduler.step()
         model.eval()
+        if hybrid and pe_anneal and hasattr(model, "set_pe_progress"):
+            model.set_pe_progress(1.0)
         val_loss = 0.0
         with torch.no_grad():
             for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
@@ -741,6 +781,12 @@ def main() -> None:
     parser.add_argument("--under-weight", type=float, default=1.0, help="Asymmetric penalty for under-predicting interior SDF")
     parser.add_argument("--no-gate-thickness", action="store_true", help="Disable OST-095 alpha-gated thickness + signed bridged residual")
     parser.add_argument("--torso-only-bridged", action="store_true", help="Enable OST-099 torso-only part-aware cavity proxy")
+    parser.add_argument("--num-tokens", type=int, default=512, help="Number of bone anchor tokens (512, 1024, 2048)")
+    parser.add_argument("--anchor-sampling", choices=["uniform", "stratified"], default="uniform", help="OST-102 anchor sampling")
+    parser.add_argument("--pe-anneal", action="store_true", help="OST-103 coarse-to-fine PE annealing for freqs >= 4")
+    parser.add_argument("--use-local-knn-bypass", action="store_true", help="OST-104 local high-res kNN geometry bypass")
+    parser.add_argument("--local-knn-k", type=int, default=24, help="k neighbors for OST-104 local kNN bypass")
+    parser.add_argument("--roi-query-frac", type=float, default=0.0, help="Fraction of batch queries from near-surface peripheral/exposed ROI")
     parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
@@ -795,6 +841,10 @@ def main() -> None:
         model_kwargs["min_thickness"] = args.min_thickness
         model_kwargs["gate_thickness_by_alpha"] = gate_t
         model_kwargs["torso_only_bridged"] = args.torso_only_bridged
+        model_kwargs["num_tokens"] = args.num_tokens
+        model_kwargs["anchor_sampling"] = args.anchor_sampling
+        model_kwargs["use_local_knn_bypass"] = args.use_local_knn_bypass
+        model_kwargs["local_knn_k"] = args.local_knn_k
         model, best_val = train_cvae_sdf(
             train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
             hybrid=True, num_freqs=args.num_freqs, bridged_grid_res=args.bridged_grid_res,
@@ -802,6 +852,12 @@ def main() -> None:
             exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
             min_thickness=args.min_thickness, gate_thickness_by_alpha=gate_t, under_weight=args.under_weight,
             torso_only_bridged=args.torso_only_bridged,
+            num_tokens=args.num_tokens,
+            anchor_sampling=args.anchor_sampling,
+            pe_anneal=args.pe_anneal,
+            use_local_knn_bypass=args.use_local_knn_bypass,
+            local_knn_k=args.local_knn_k,
+            roi_query_frac=args.roi_query_frac,
         )
         prefix = "osteowrap-hybrid-sdf"
     elif args.arch == "shell_sdf":
