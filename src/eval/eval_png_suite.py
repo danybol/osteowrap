@@ -71,7 +71,7 @@ def _plot_panel(
     ax.set_ylim(center[1] - span, center[1] + span)
     ax.set_zlim(center[2] - span, center[2] + span)
     ax.view_init(elev=elev, azim=azim)
-    ax.set_box_aspect([1, 1, 1])
+    ax.set_box_aspect([1, 1, 1], zoom=1.20)
     ax.set_axis_off()
     ax.set_title(title, color="#f8fafc", fontsize=10, pad=4)
 
@@ -110,8 +110,8 @@ def render_overview_png(
     s_r.vertices = s_r.vertices @ rot_z.T
 
     all_v = np.vstack([s_r.vertices, b_r.vertices])
-    center = all_v.mean(axis=0)
-    span = (all_v.max(axis=0) - all_v.min(axis=0)).max() * 0.48
+    center = 0.5 * (all_v.min(axis=0) + all_v.max(axis=0))
+    span = (all_v.max(axis=0) - all_v.min(axis=0)).max() * 0.44
 
     views = [
         ("Lateral", 12, 0),

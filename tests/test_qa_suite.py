@@ -169,3 +169,65 @@ def test_ost057_and_ost061_sampling_and_focal_loss() -> None:
     assert torch.isfinite(loss) and float(loss) > 0.0
 
 
+def test_ost096_anti_webbing_and_concavity_fp() -> None:
+    from src.eval.qa_suite import check_air_gap_webbing, check_cross_section_limb_separation
+    from src.eval.val_diagnostic import compute_3d_scorecard
+
+    # Two separated legs under a torso
+    leg_l = trimesh.creation.cylinder(radius=0.06, height=0.8, sections=12)
+    leg_l.apply_translation([-0.3, 0.0, -0.4])
+    leg_r = trimesh.creation.cylinder(radius=0.06, height=0.8, sections=12)
+    leg_r.apply_translation([0.3, 0.0, -0.4])
+    torso = trimesh.creation.box(extents=[0.8, 0.4, 0.3])
+    torso.apply_translation([0.0, 0.0, 0.15])
+    bone = trimesh.util.concatenate([leg_l, leg_r, torso])
+
+    # Clean separated skin: 2 separate leg sleeves + torso
+    s_l = trimesh.creation.cylinder(radius=0.09, height=0.82, sections=12)
+    s_l.apply_translation([-0.3, 0.0, -0.4])
+    s_r = trimesh.creation.cylinder(radius=0.09, height=0.82, sections=12)
+    s_r.apply_translation([0.3, 0.0, -0.4])
+    s_t = trimesh.creation.box(extents=[0.85, 0.45, 0.35])
+    s_t.apply_translation([0.0, 0.0, 0.15])
+    clean_skin = trimesh.util.concatenate([s_l, s_r, s_t])
+
+    ls_clean = check_cross_section_limb_separation(bone, clean_skin, n_slices=4, grid_res=48)
+    assert ls_clean["limb_slices_evaluated"] > 0
+    assert ls_clean["limb_separation_ratio"] >= 0.99
+    assert ls_clean["status"] == "PASS"
+
+    aw_clean = check_air_gap_webbing(bone, clean_skin, n_pairs=60)
+    assert aw_clean["air_gap_webbing_rate"] <= 0.08
+    assert aw_clean["status"] == "PASS"
+
+    # Webbed skin: one giant box fusing both legs
+    webbed_skin = trimesh.creation.box(extents=[0.9, 0.45, 1.2])
+    webbed_skin.apply_translation([0.0, 0.0, -0.25])
+    ls_web = check_cross_section_limb_separation(bone, webbed_skin, n_slices=4, grid_res=48)
+    assert ls_web["merged_slice_frac"] > 0.5
+    assert ls_web["status"] in ("WARN", "FAIL")
+
+    aw_web = check_air_gap_webbing(bone, webbed_skin, n_pairs=60)
+    assert aw_web["air_gap_webbing_rate"] > 0.20
+    assert aw_web["status"] == "FAIL"
+
+    # Exterior-Concavity FP Rate
+    gx = gy = gz = np.linspace(-1.0, 1.0, 16, dtype=np.float32)
+    xx, yy, zz = np.meshgrid(gx, gy, gz, indexing="ij")
+    gpts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    q_pts = np.random.default_rng(0).uniform(-0.8, 0.8, size=(400, 3)).astype(np.float32)
+    q_sdf = np.linalg.norm(q_pts, axis=1) - 0.3  # GT sphere r=0.3
+    bridged_grid = (np.linalg.norm(gpts, axis=1) - 0.7).reshape(16, 16, 16)  # bridged r=0.7
+    pred_bad = (np.linalg.norm(gpts, axis=1) - 0.65).reshape(16, 16, 16)  # over-inflated
+    pred_good = (np.linalg.norm(gpts, axis=1) - 0.30).reshape(16, 16, 16)  # exact
+
+    gt_s = trimesh.creation.icosphere(subdivisions=2, radius=0.3)
+    b_pts = gt_s.sample(128)
+    b_exp = np.zeros(128, dtype=bool)
+    sc_bad = compute_3d_scorecard(gt_s, gt_s, b_pts, q_pts, q_sdf, b_exp, grid_axes=(gx, gy, gz), pred_grid=pred_bad, bridged_grid=bridged_grid)
+    sc_good = compute_3d_scorecard(gt_s, gt_s, b_pts, q_pts, q_sdf, b_exp, grid_axes=(gx, gy, gz), pred_grid=pred_good, bridged_grid=bridged_grid)
+    assert sc_bad["ext_concavity_fp"] > 0.7
+    assert sc_good["ext_concavity_fp"] < 0.05
+
+
+

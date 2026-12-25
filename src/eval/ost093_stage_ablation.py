@@ -122,13 +122,17 @@ def _plot_3d(ax: Any, b_pts: np.ndarray, mesh: trimesh.Trimesh | None, title: st
         sh = np.clip(0.35 + 0.65 * np.abs(m.face_normals @ light), 0.2, 1.0)
         cols = np.stack([color[0] * sh, color[1] * sh, color[2] * sh, np.full(len(sh), 0.35)], axis=1)
         ax.add_collection3d(Poly3DCollection(m.vertices[m.faces], facecolors=cols, linewidths=0.0))
-    c = b_pts.mean(axis=0)
-    sp = float((b_pts.max(axis=0) - b_pts.min(axis=0)).max()) * 0.62
+    all_pts = [b_pts]
+    if mesh is not None and len(mesh.vertices) > 0:
+        all_pts.append(mesh.vertices)
+    stacked = np.vstack(all_pts)
+    c = 0.5 * (stacked.min(axis=0) + stacked.max(axis=0))
+    sp = max(float((stacked.max(axis=0) - stacked.min(axis=0)).max()) * 0.44, 0.15)
     ax.set_xlim(c[0] - sp, c[0] + sp)
     ax.set_ylim(c[1] - sp, c[1] + sp)
     ax.set_zlim(c[2] - sp, c[2] + sp)
     ax.view_init(elev=15, azim=20)
-    ax.set_box_aspect([1, 1, 1])
+    ax.set_box_aspect([1, 1, 1], zoom=1.22)
     ax.set_axis_off()
     ax.set_title(title, color="#f8fafc", fontsize=8.5, pad=2)
 

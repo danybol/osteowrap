@@ -517,6 +517,204 @@ def check_boundary_clip(
     return out
 
 
+def check_cross_section_limb_separation(
+    bone: trimesh.Trimesh,
+    skin: trimesh.Trimesh,
+    b_pts: np.ndarray | None = None,
+    n_slices: int = 6,
+    grid_res: int = 80,
+) -> dict[str, Any]:
+    """(9) OST-096: Cross-section limb separation (bone vs pred-skin connected-component counts in limb Z-slices)."""
+    from scipy.ndimage import label
+    from scipy.sparse.csgraph import connected_components
+    from scipy.spatial import cKDTree
+
+    if b_pts is None:
+        if len(bone.faces) > 0:
+            b_pts, _ = trimesh.sample.sample_surface(bone, 4096)
+        else:
+            b_pts = np.asarray(bone.vertices, dtype=np.float64)
+    b_pts = np.asarray(b_pts, dtype=np.float64)
+
+    if len(b_pts) < 16 or len(skin.faces) < 4:
+        return {
+            "limb_slices_evaluated": 0,
+            "limb_separation_ratio": 1.0,
+            "merged_slice_frac": 0.0,
+            "status": "WARN",
+        }
+
+    z_min, z_max = float(b_pts[:, 2].min()), float(b_pts[:, 2].max())
+    z_ext = z_max - z_min
+    if z_ext < 1e-5:
+        return {
+            "limb_slices_evaluated": 0,
+            "limb_separation_ratio": 1.0,
+            "merged_slice_frac": 0.0,
+            "status": "PASS",
+        }
+
+    xy_min = np.minimum(b_pts[:, :2].min(axis=0), skin.bounds[0, :2]) - 0.02
+    xy_max = np.maximum(b_pts[:, :2].max(axis=0), skin.bounds[1, :2]) + 0.02
+    max_xy_ext = float((b_pts[:, :2].max(axis=0) - b_pts[:, :2].min(axis=0)).max())
+    cluster_r = max(0.055 * max_xy_ext, 0.03)
+    slab_half = max(0.03 * z_ext, 0.015)
+
+    gx = np.linspace(xy_min[0], xy_max[0], grid_res, dtype=np.float64)
+    gy = np.linspace(xy_min[1], xy_max[1], grid_res, dtype=np.float64)
+    xx, yy = np.meshgrid(gx, gy, indexing="ij")
+    xy_grid = np.column_stack([xx.ravel(), yy.ravel()])
+
+    z_levels = np.linspace(z_min + 0.08 * z_ext, z_min + 0.42 * z_ext, n_slices)
+    sep_ratios: list[float] = []
+    merged_flags: list[float] = []
+
+    for zk in z_levels:
+        slab = b_pts[np.abs(b_pts[:, 2] - zk) <= slab_half, :2]
+        if len(slab) < 12:
+            continue
+        tree = cKDTree(slab)
+        adj = tree.sparse_distance_matrix(tree, max_distance=cluster_r, output_type="coo_matrix")
+        n_comp, labels = connected_components(adj, directed=False)
+        centroids = []
+        for cid in range(n_comp):
+            pts_c = slab[labels == cid]
+            if len(pts_c) >= 5:
+                centroids.append(pts_c.mean(axis=0))
+        n_bone = len(centroids)
+        if n_bone < 2:
+            continue
+        c_arr = np.asarray(centroids)
+        c_dists = np.linalg.norm(c_arr[:, None, :] - c_arr[None, :, :], axis=-1)
+        np.fill_diagonal(c_dists, np.inf)
+        if float(c_dists.min()) < 0.10:
+            continue
+
+        pts_3d = np.column_stack([xy_grid, np.full(len(xy_grid), zk, dtype=np.float64)])
+        if skin.is_watertight:
+            occ = skin.contains(pts_3d).reshape(grid_res, grid_res)
+        else:
+            occ = (trimesh.proximity.signed_distance(skin, pts_3d) >= 0.0).reshape(grid_res, grid_res)
+        lbl, n_raw = label(occ, structure=np.ones((3, 3), dtype=int))
+        n_skin = 0
+        for sid in range(1, n_raw + 1):
+            if int(np.sum(lbl == sid)) >= 3:
+                n_skin += 1
+
+        sep_ratios.append(min(n_skin, n_bone) / float(n_bone))
+        merged_flags.append(1.0 if n_skin < n_bone else 0.0)
+
+    if not sep_ratios:
+        return {
+            "limb_slices_evaluated": 0,
+            "limb_separation_ratio": 1.0,
+            "merged_slice_frac": 0.0,
+            "status": "PASS",
+        }
+
+    sep_mean = float(np.mean(sep_ratios))
+    merged_frac = float(np.mean(merged_flags))
+    status = _gate(
+        sep_mean,
+        pass_ok=(sep_mean >= 0.85 and merged_frac <= 0.25),
+        warn_ok=(sep_mean >= 0.60),
+    )
+    return {
+        "limb_slices_evaluated": len(sep_ratios),
+        "limb_separation_ratio": round(sep_mean, 4),
+        "merged_slice_frac": round(merged_frac, 4),
+        "status": status,
+    }
+
+
+def check_air_gap_webbing(
+    bone: trimesh.Trimesh,
+    skin: trimesh.Trimesh,
+    b_pts: np.ndarray | None = None,
+    n_pairs: int = 200,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """(10) OST-096: Inter-part air-gap webbing (geodesically distant bone pairs bridged through exterior air)."""
+    from scipy.sparse.csgraph import shortest_path
+    from scipy.spatial import cKDTree
+
+    if b_pts is None:
+        if len(bone.faces) > 0:
+            b_pts, _ = trimesh.sample.sample_surface(bone, 1536)
+        else:
+            b_pts = np.asarray(bone.vertices, dtype=np.float64)
+    pts = np.asarray(b_pts, dtype=np.float64)
+    if len(pts) > 1536:
+        idx = np.random.default_rng(seed).choice(len(pts), 1536, replace=False)
+        pts = pts[idx]
+
+    if len(pts) < 32 or len(skin.faces) < 4:
+        return {"air_gap_pairs_evaluated": 0, "air_gap_webbing_rate": 0.0, "status": "WARN"}
+
+    ext = pts.max(axis=0) - pts.min(axis=0)
+    max_ext = float(ext.max())
+    h_ax = 0 if ext[0] >= ext[1] else 1
+    t_h = (pts[:, h_ax] - pts[:, h_ax].min()) / max(float(ext[h_ax]), 1e-6)
+    z_t = (pts[:, 2] - pts[:, 2].min()) / max(float(ext[2]), 1e-6)
+    is_torso_core = (t_h >= 0.25) & (t_h <= 0.75) & (z_t >= 0.42)
+
+    tree = cKDTree(pts)
+    max_edge = max(0.08 * max_ext, 0.04)
+    graph = tree.sparse_distance_matrix(tree, max_distance=max_edge, output_type="coo_matrix").tocsr()
+
+    rng = np.random.default_rng(seed)
+    src_idx = rng.choice(len(pts), min(192, len(pts)), replace=False)
+    geo_dists = shortest_path(graph, directed=False, indices=src_idx)
+
+    cand_i: list[int] = []
+    cand_j: list[int] = []
+    max_eucl = max(0.65 * max_ext, 0.65)
+    for k, si in enumerate(src_idx):
+        eucl = np.linalg.norm(pts - pts[si], axis=1)
+        g_row = geo_dists[k]
+        valid = (
+            (eucl >= 0.08)
+            & (eucl <= max_eucl)
+            & ((g_row >= 3.0 * eucl) | np.isinf(g_row))
+        )
+        if is_torso_core[si]:
+            valid &= ~is_torso_core
+        js = np.where(valid)[0]
+        if len(js) > 0:
+            pick = rng.choice(js, min(4, len(js)), replace=False)
+            for pj in pick:
+                cand_i.append(int(si))
+                cand_j.append(int(pj))
+
+    if not cand_i:
+        return {"air_gap_pairs_evaluated": 0, "air_gap_webbing_rate": 0.0, "status": "PASS"}
+
+    if len(cand_i) > n_pairs:
+        sel = rng.choice(len(cand_i), n_pairs, replace=False)
+        cand_i = [cand_i[s] for s in sel]
+        cand_j = [cand_j[s] for s in sel]
+
+    p_a = pts[cand_i]
+    p_b = pts[cand_j]
+    ts = np.array([0.30, 0.50, 0.70], dtype=np.float64)[None, :, None]
+    chords = p_a[:, None, :] * (1.0 - ts) + p_b[:, None, :] * ts
+    flat = chords.reshape(-1, 3)
+
+    if skin.is_watertight:
+        inside = skin.contains(flat).reshape(len(cand_i), 3)
+    else:
+        inside = (trimesh.proximity.signed_distance(skin, flat) >= 0.0).reshape(len(cand_i), 3)
+
+    webbed = np.mean(inside, axis=1) >= 0.66
+    rate = float(np.mean(webbed))
+    status = _gate(rate, pass_ok=(rate <= 0.08), warn_ok=(rate <= 0.20))
+    return {
+        "air_gap_pairs_evaluated": len(cand_i),
+        "air_gap_webbing_rate": round(rate, 4),
+        "status": status,
+    }
+
+
 def run_qa_for_specimen(
     bone: trimesh.Trimesh,
     skin: trimesh.Trimesh,
@@ -537,7 +735,7 @@ def run_qa_for_specimen(
     tight_after_vol: float | None = None,
     slug: str = "",
 ) -> dict[str, Any]:
-    """Run all OST-052 + OST-055 + OST-063 + OST-086 QA checks and compute an overall PASS/WARN/FAIL verdict."""
+    """Run all OST-052 + OST-055 + OST-063 + OST-086 + OST-096 QA checks and compute an overall PASS/WARN/FAIL verdict."""
     c1 = check_connected_components(skin)
     c2 = check_surface_roughness(skin)
     c5 = check_orientation_and_aspect(bone, skin)
@@ -551,6 +749,8 @@ def run_qa_for_specimen(
     )
     c7 = check_z_banding(skin)
     c8 = check_boundary_clip(skin, grid_min=grid_min, grid_max=grid_max)
+    c9 = check_cross_section_limb_separation(bone, skin, b_pts=b_pts)
+    c10 = check_air_gap_webbing(bone, skin, b_pts=b_pts)
 
     checks: dict[str, Any] = {
         "connected_components": c1,
@@ -559,6 +759,8 @@ def run_qa_for_specimen(
         "cavity_bridging": c6,
         "z_banding": c7,
         "boundary_clip": c8,
+        "limb_separation": c9,
+        "air_gap_webbing": c10,
     }
 
     if model is not None and ctx is not None and device is not None:
@@ -595,12 +797,12 @@ def run_qa_for_specimen(
 
 
 def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
-    """Format multi-specimen OST-052/055/063/086 QA report as a concise Markdown table."""
+    """Format multi-specimen OST-052/055/063/086/096 QA report as a concise Markdown table."""
     lines = [
-        "# OST-052 / OST-055 / OST-063 / OST-086 Automated Mesh & Field QA Report",
+        "# OST-052 / OST-055 / OST-063 / OST-086 / OST-096 Automated Mesh & Field QA Report",
         "",
-        "| Target | Overall | Components | Laplacian Energy | Z/XY Banding | Boundary Clip | alpha Grad | ROI vs Ctrl p_exp (Sheath p50) | Axis Cos | Torso Fill / Deep-Cav FN |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Target | Overall | Components | Laplacian Energy | Z/XY Banding | Boundary Clip | Limb Sep | Air-Gap Web | alpha Grad | ROI vs Ctrl p_exp (Sheath p50) | Axis Cos | Torso Fill / Deep-Cav FN |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for name, res in report.items():
         ch = res["checks"]
@@ -608,6 +810,8 @@ def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
         sr = ch["surface_roughness"]
         zb = ch.get("z_banding", {})
         bc = ch.get("boundary_clip", {})
+        ls = ch.get("limb_separation", {})
+        aw = ch.get("air_gap_webbing", {})
         oa = ch["orientation_aspect"]
         cb = ch.get("cavity_bridging", {})
         al = ch.get("alpha_smoothness", {})
@@ -630,11 +834,13 @@ def format_qa_markdown(report: dict[str, dict[str, Any]]) -> str:
         )
         zb_str = f"{zb.get('z_vs_xy_ratio', '-')} [{zb.get('status', '-')}]" if zb else "-"
         bc_str = f"wt={bc.get('is_watertight', '-')} ({bc.get('clipped_vert_pct', '-')}%) [{bc.get('status', '-')}]" if bc else "-"
+        ls_str = f"{ls.get('limb_separation_ratio', '-')} (m={ls.get('merged_slice_frac', '-')}) [{ls.get('status', '-')}]" if ls else "-"
+        aw_str = f"{aw.get('air_gap_webbing_rate', '-')} [{aw.get('status', '-')}]" if aw else "-"
         lines.append(
             f"| {name} | **{res['overall_status']}** | "
             f"{cc['num_components']} [{cc['status']}] | "
             f"{sr['laplacian_energy_mean']} [{sr['status']}] | "
-            f"{zb_str} | {bc_str} | "
+            f"{zb_str} | {bc_str} | {ls_str} | {aw_str} | "
             f"{al_str} | {ex_str} | "
             f"{oa['axis_cos_sim']} [{oa['status']}] | "
             f"{cb_str} |"

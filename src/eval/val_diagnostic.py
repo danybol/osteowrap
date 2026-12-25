@@ -445,12 +445,13 @@ def compute_3d_scorecard(
     b_exp_mask: np.ndarray,
     grid_axes: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     pred_grid: np.ndarray | None = None,
+    bridged_grid: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """OST-094: Compute 3D IoU/Dice, Vol Ratio, F-Score@0.01/0.02, HD95, Normal Consistency, Thickness Ratio, Containment."""
+    """OST-094/096: Compute 3D IoU/Dice, Vol Ratio, F-Score@0.01/0.02, HD95, Normal Consistency, Thickness Ratio, Containment, Ext-Concavity FP."""
     from scipy.interpolate import RegularGridInterpolator
 
     if gt_mesh is None or pred_mesh is None or len(pred_mesh.faces) < 4 or len(gt_mesh.faces) < 4:
-        return {k: 0.0 for k in ("iou_3d", "dice_3d", "vol_ratio", "f1_01", "prec_01", "rec_01", "f1_02", "prec_02", "rec_02", "hd95", "normal_consistency", "thick_ratio_non_exp", "thick_ratio_exp", "bone_containment")}
+        return {k: 0.0 for k in ("iou_3d", "dice_3d", "vol_ratio", "f1_01", "prec_01", "rec_01", "f1_02", "prec_02", "rec_02", "hd95", "normal_consistency", "thick_ratio_non_exp", "thick_ratio_exp", "bone_containment", "ext_concavity_fp")}
 
     # 1. 3D IoU / Dice on query points (fast SDF grid interpolation avoids BVH OOM)
     gt_occ = q_sdf <= 0.0
@@ -465,6 +466,15 @@ def compute_3d_scorecard(
     union = float(np.sum(gt_occ | pred_occ))
     iou_3d = inter / max(union, 1.0)
     dice_3d = (2.0 * inter) / max(float(np.sum(gt_occ) + np.sum(pred_occ)), 1.0)
+
+    # 1b. OST-096: Exterior-Concavity False-Positive Rate (inside bridged_sdf but outside GT skin, predicted inside)
+    ext_concavity_fp = 0.0
+    if grid_axes is not None and bridged_grid is not None:
+        b_interp = RegularGridInterpolator(grid_axes, bridged_grid, bounds_error=False, fill_value=1.0)
+        bridged_in = b_interp(q_pts) <= 0.0
+        concav_mask = bridged_in & (~gt_occ)
+        if np.sum(concav_mask) >= 10:
+            ext_concavity_fp = float(np.mean(pred_occ[concav_mask]))
 
     # 2. Signed Volume Ratio
     gt_vol = float(abs(gt_mesh.volume))
@@ -521,6 +531,7 @@ def compute_3d_scorecard(
         "thick_ratio_non_exp": round(tr_non, 3),
         "thick_ratio_exp": round(tr_exp, 3),
         "bone_containment": round(cont, 4),
+        "ext_concavity_fp": round(ext_concavity_fp, 4),
     }
 
 
@@ -638,14 +649,14 @@ def run_scorecard_vs_baselines(
         m_bridged = _grid_mc(g_bridged, gmin, step, sigma=0.0, taub=12)
         m_neural = _grid_mc(g_neural, gmin, step, sigma=0.85, taub=12)
 
-        sc_c = compute_3d_scorecard(gt_mesh, m_const, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_const)
-        sc_b = compute_3d_scorecard(gt_mesh, m_bridged, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_bridged)
-        sc_n = compute_3d_scorecard(gt_mesh, m_neural, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_neural)
+        sc_c = compute_3d_scorecard(gt_mesh, m_const, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_const, bridged_grid=g_bridged)
+        sc_b = compute_3d_scorecard(gt_mesh, m_bridged, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_bridged, bridged_grid=g_bridged)
+        sc_n = compute_3d_scorecard(gt_mesh, m_neural, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_neural, bridged_grid=g_bridged)
         agg["const_dilate"].append(sc_c)
         agg["bridged_taub12"].append(sc_b)
         agg["neural_taub12"].append(sc_n)
         per_spec[sid] = {"const_dilate": sc_c, "bridged_taub12": sc_b, "neural_taub12": sc_n}
-        print(f"[{sid}] IoU: const={sc_c['iou_3d']:.3f} bridged={sc_b['iou_3d']:.3f} neural={sc_n['iou_3d']:.3f} | F1@0.02: const={sc_c['f1_02']:.3f} bridged={sc_b['f1_02']:.3f} neural={sc_n['f1_02']:.3f}")
+        print(f"[{sid}] IoU: const={sc_c['iou_3d']:.3f} bridged={sc_b['iou_3d']:.3f} neural={sc_n['iou_3d']:.3f} | ExtFP: neural={sc_n['ext_concavity_fp']:.3f}")
 
         if sid in vis_ids and gt_mesh is not None:
             vis_rows.append({"sid": sid, "b_pts": b_pts, "gt": gt_mesh, "bridged": m_bridged, "neural": m_neural, "sc_b": sc_b, "sc_n": sc_n})
@@ -656,18 +667,18 @@ def run_scorecard_vs_baselines(
 
     (out_dir / "ost094_scorecard_report.json").write_text(json.dumps({"summary": summary, "per_specimen": per_spec}, indent=2))
     md_lines = [
-        "# OST-094 Validation Scorecard vs Zero-Learning Baselines (n=19)",
+        "# OST-094 / OST-096 Validation Scorecard vs Zero-Learning Baselines (n=19)",
         f"Constant dilation radius tuned to train median: `{const_d:.4f}`",
         "",
-        "| Method | 3D IoU | 3D Dice | Vol Ratio | F1@0.01 | F1@0.02 (P / R) | HD95 | Norm Cons | Thick Ratio (Non-Exp / Exp) | Bone Contain |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Method | 3D IoU | 3D Dice | Vol Ratio | F1@0.01 | F1@0.02 (P / R) | HD95 | Norm Cons | Thick Ratio (Non-Exp / Exp) | Bone Contain | Ext-Concav FP |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for m in methods:
         s = summary[m]
         md_lines.append(
             f"| `{m}` | {s['iou_3d']:.4f} | {s['dice_3d']:.4f} | {s['vol_ratio']:.3f}x | {s['f1_01']:.4f} | "
             f"{s['f1_02']:.4f} ({s['prec_02']:.3f}/{s['rec_02']:.3f}) | {s['hd95']:.4f} | {s['normal_consistency']:.4f} | "
-            f"{s['thick_ratio_non_exp']:.2f}x / {s['thick_ratio_exp']:.2f}x | {s['bone_containment']:.3f} |"
+            f"{s['thick_ratio_non_exp']:.2f}x / {s['thick_ratio_exp']:.2f}x | {s['bone_containment']:.3f} | {s['ext_concavity_fp']:.4f} |"
         )
     md_txt = "\n".join(md_lines) + "\n"
     (out_dir / "ost094_scorecard_report.md").write_text(md_txt)
@@ -679,8 +690,13 @@ def run_scorecard_vs_baselines(
         light /= np.linalg.norm(light)
         for r_i, vr in enumerate(vis_rows):
             bp = vr["b_pts"]
-            cent = bp.mean(axis=0)
-            span = max(float((bp.max(axis=0) - bp.min(axis=0)).max()) * 0.62, 0.45)
+            all_pts = [bp]
+            for m_tmp in (vr["gt"], vr["bridged"], vr["neural"]):
+                if m_tmp is not None and len(m_tmp.vertices) > 0:
+                    all_pts.append(m_tmp.vertices)
+            stacked = np.vstack(all_pts)
+            cent = 0.5 * (stacked.min(axis=0) + stacked.max(axis=0))
+            span = max(float((stacked.max(axis=0) - stacked.min(axis=0)).max()) * 0.44, 0.15)
             for c_i, (mesh, title, rgb) in enumerate([
                 (vr["gt"], f"{vr['sid']} · GT Skin", (0.25, 0.82, 0.65)),
                 (vr["bridged"], f"bridged+Taub12 (IoU={vr['sc_b']['iou_3d']:.2f}, Vol={vr['sc_b']['vol_ratio']:.2f}x)", (0.95, 0.75, 0.25)),
@@ -700,11 +716,11 @@ def run_scorecard_vs_baselines(
                 ax.set_ylim(cent[1] - span, cent[1] + span)
                 ax.set_zlim(cent[2] - span, cent[2] + span)
                 ax.view_init(elev=15, azim=20)
-                ax.set_box_aspect([1, 1, 1])
+                ax.set_box_aspect([1, 1, 1], zoom=1.22)
                 ax.set_axis_off()
                 ax.set_title(title, color="#f8fafc", fontsize=9, pad=2)
-        fig.suptitle("OST-094: Held-Out GT vs bridged_sdf+Taubin12 vs Neural SDF", color="#f8fafc", fontsize=13, fontweight="bold", y=0.995)
-        plt.tight_layout(rect=[0, 0, 1, 0.97])
+        fig.suptitle("OST-094 / OST-096: Held-Out GT vs bridged_sdf+Taubin12 vs Neural SDF", color="#f8fafc", fontsize=13, fontweight="bold", y=0.995)
+        plt.subplots_adjust(left=0.01, right=0.99, top=0.95, bottom=0.01, wspace=0.02, hspace=0.08)
         plt.savefig(out_dir / "ost094_scorecard_comparison.png", dpi=135, facecolor="#0f172a")
         plt.close(fig)
 
