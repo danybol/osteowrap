@@ -342,13 +342,14 @@ class HybridHullEikonalSDF(nn.Module):
             for qs in range(0, q_len, 1024):
                 qe = min(qs + 1024, q_len)
                 qc = q_rms[:, qs:qe]
-                d_qb = torch.cdist(qc, b_xyz, p=2)
-                nn_d, nn_i = torch.topk(d_qb, k=k_eff, dim=-1, largest=False)
+                d_qb = torch.cdist(qc.detach(), b_xyz, p=2)
+                nn_i = torch.topk(d_qb, k=k_eff, dim=-1, largest=False).indices
                 nbr_xyz = b_xyz[b_idx.unsqueeze(-1), nn_i]
                 nbr_nrm = b_nrm[b_idx.unsqueeze(-1), nn_i]
                 dx = qc.unsqueeze(2) - nbr_xyz
+                d_safe = torch.sqrt((dx**2).sum(dim=-1, keepdim=True) + 1e-6)
                 n_dot = (dx * nbr_nrm).sum(dim=-1, keepdim=True)
-                raw_f = torch.cat([dx, nbr_nrm, nn_d.unsqueeze(-1), n_dot], dim=-1)
+                raw_f = torch.cat([dx, nbr_nrm, d_safe, n_dot], dim=-1)
                 knn_feats.append(self.local_knn_mlp(raw_f).max(dim=2).values)
             q_tok_local = q_tok + self.local_knn_proj(torch.cat(knn_feats, dim=1))
         else:
