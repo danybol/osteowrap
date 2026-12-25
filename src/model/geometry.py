@@ -183,8 +183,8 @@ def compute_torso_core_mask(
         if is_compact:
             z_pass = z_t >= 0.05
         else:
-            # Standing/tall vs prone/flat: exclude lower limb zone
-            z_thresh = 0.34 if (z_ext / ap_ext) >= 0.25 else 0.18
+            # Standing/tall vs prone/flat: include lower ribcage, exclude legs
+            z_thresh = 0.32 if (z_ext / ap_ext) >= 0.25 else 0.16
             z_pass = z_t >= z_thresh
 
         # Bin along AP axis (16 bins) and measure cross-sectional spread in upper body
@@ -281,8 +281,9 @@ def precompute_bridged_volume_rms(
     req_ext = float(bone_xyz_rms.abs().max().detach().item()) + 0.45
     extent = max(float(extent), req_ext)
     step_sz = (2.0 * extent) / (grid_res - 1)
+    eff_close_radius = max(close_radius, 0.42) if torso_only else close_radius
     if close_iters is None:
-        close_iters = max(2, int(round(close_radius / step_sz)))
+        close_iters = max(2, int(round(eff_close_radius / step_sz)))
 
     torso_mask = compute_torso_core_mask(bone_xyz_rms, region_ids=region_ids) if torso_only else None
     torso_obbs: list[Any] = []

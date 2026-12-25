@@ -647,7 +647,7 @@ def run_scorecard_vs_baselines(
         g_bridged = np.concatenate(bsdf_chunks, axis=0).reshape(grid_res, grid_res, grid_res)
         g_neural = np.concatenate(neur_chunks, axis=0).reshape(grid_res, grid_res, grid_res)
         m_bridged = _grid_mc(g_bridged, gmin, step, sigma=0.0, taub=12)
-        m_neural = _grid_mc(g_neural, gmin, step, sigma=0.85, taub=12)
+        m_neural = _grid_mc(g_neural, gmin, step, sigma=0.35, taub=4)
 
         sc_c = compute_3d_scorecard(gt_mesh, m_const, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_const, bridged_grid=g_bridged)
         sc_b = compute_3d_scorecard(gt_mesh, m_bridged, b_pts, q_pts, q_sdf, b_exp_mask, grid_axes=(gx, gy, gz), pred_grid=g_bridged, bridged_grid=g_bridged)
