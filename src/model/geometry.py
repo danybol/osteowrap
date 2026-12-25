@@ -408,6 +408,13 @@ def compute_bridged_sdf_rms(
     return torch.stack(out_dists, dim=0).unsqueeze(-1)
 
 
+def smooth_min_sdf(a: torch.Tensor, b: torch.Tensor, k: float = 0.08) -> torch.Tensor:
+    """OST-115: Eikonal-safe C^1 polynomial smooth-union (smin) of two SDF fields."""
+    k_eff = max(float(k), 1e-4)
+    h = torch.clamp(0.5 + 0.5 * (b - a) / k_eff, 0.0, 1.0)
+    return b * (1.0 - h) + a * h - k_eff * h * (1.0 - h)
+
+
 def smooth_min_cdist(query: torch.Tensor, ref: torch.Tensor, tau: float = 0.02) -> torch.Tensor:
     """Smooth differentiable approximation to cdist(query, ref).min(dim=-1).values for Eikonal stability."""
     dists = _safe_cdist(query, ref)

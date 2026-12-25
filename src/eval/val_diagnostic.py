@@ -541,6 +541,8 @@ def run_scorecard_vs_baselines(
     train_dir: Path,
     out_dir: Path,
     grid_res: int = 96,
+    smin_fallback: bool = False,
+    smin_k: float = 0.08,
 ) -> dict[str, Any]:
     """OST-094: Head-to-head 3D scorecard comparing Neural SDF vs Constant Dilation vs Raw bridged_sdf+Taubin12."""
     from src.model.geometry import compute_bridged_sdf_rms, normalize_by_rms, precompute_bridged_volume_rms
@@ -550,6 +552,9 @@ def run_scorecard_vs_baselines(
     state = torch.load(ckpt_path, map_location=device)
     model = HybridHullEikonalSDF(**state.get("model_kwargs", {})).to(device)
     model.load_state_dict(state["model_state_dict"], strict=False)
+    if smin_fallback:
+        model.smin_fallback = True
+        model.smin_k = float(smin_k)
     model.eval()
 
     # Tune constant dilation radius to training median thickness
@@ -736,6 +741,8 @@ def main() -> None:
     parser.add_argument("--hf-subpath", default="eval_outputs/val_diagnostic")
     parser.add_argument("--grid-res", type=int, default=96)
     parser.add_argument("--scorecard", action="store_true", help="Run OST-094 3D scorecard vs zero-learning baselines")
+    parser.add_argument("--smin-fallback", action="store_true", help="Override model.smin_fallback=True at eval time")
+    parser.add_argument("--smin-k", type=float, default=0.08, help="Smooth-min blending scale k")
     args = parser.parse_args()
 
     token = os.environ.get("HF_TOKEN")
@@ -743,7 +750,15 @@ def main() -> None:
     patterns = ["val/*", "train/*"] if args.scorecard else ["val/*"]
     ds_dir = Path(snapshot_download(args.hf_dataset, repo_type="dataset", allow_patterns=patterns, token=token))
     if args.scorecard:
-        run_scorecard_vs_baselines(ckpt_path, ds_dir / "val", ds_dir / "train", args.out_dir, grid_res=args.grid_res)
+        run_scorecard_vs_baselines(
+            ckpt_path,
+            ds_dir / "val",
+            ds_dir / "train",
+            args.out_dir,
+            grid_res=args.grid_res,
+            smin_fallback=args.smin_fallback,
+            smin_k=args.smin_k,
+        )
     else:
         run_val_diagnostic(ckpt_path, ds_dir / "val", args.out_dir, grid_res=args.grid_res)
 

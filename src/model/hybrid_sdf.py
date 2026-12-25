@@ -15,6 +15,7 @@ from src.model.geometry import (
     normalize_by_rms,
     precompute_bridged_volume_rms,
     smooth_min_cdist,
+    smooth_min_sdf,
 )
 from src.model.transformer import CrossAttentionBlock
 
@@ -48,6 +49,7 @@ class HybridHullEikonalSDF(nn.Module):
         zero_alpha: bool = False,
         smin_fallback: bool = False,
         smin_k: float = 0.08,
+        use_exposed_exclusion: bool = True,
     ) -> None:
         super().__init__()
         if query_mode not in ("pe_bypass", "unified_knn", "two_stage_knn"):
@@ -67,6 +69,7 @@ class HybridHullEikonalSDF(nn.Module):
         self.zero_alpha = zero_alpha
         self.smin_fallback = smin_fallback
         self.smin_k = smin_k
+        self.use_exposed_exclusion = use_exposed_exclusion
         self.pe_progress: float = 1.0
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(
@@ -294,8 +297,15 @@ class HybridHullEikonalSDF(nn.Module):
 
         z_tok = self.z_proj(z).unsqueeze(1)
         tokens = self.encoder(torch.cat([z_tok, c_tok.unsqueeze(1), r_tok, sc_tok, pres_tok, phys_tok, t_toks, b_tok], dim=1))
+        b_bridged_in = b_xyz_rms
+        if bone_p_exposed is not None and getattr(self, "use_exposed_exclusion", True):
+            b_bridged_in = b_xyz_rms.clone()
+            for bi in range(b):
+                non_exp = bone_p_exposed[bi] < 0.55
+                if int(non_exp.sum().item()) >= 64 and not bool(non_exp.all().item()):
+                    b_bridged_in[bi, ~non_exp] = b_xyz_rms[bi, non_exp][0]
         bridged_vol = precompute_bridged_volume_rms(
-            b_xyz_rms,
+            b_bridged_in,
             grid_res=self.bridged_grid_res,
             close_radius=0.33,
             flood_fill=True,
@@ -420,10 +430,15 @@ class HybridHullEikonalSDF(nn.Module):
         min_t: float | torch.Tensor = (1.0 - p_exp_mod) * self.min_thickness if use_exposure_floor else self.min_thickness
         span = self.max_thickness - min_t
         thickness = min_t + span * torch.sigmoid(self.head(q_tok_local).squeeze(-1))
+        exp_gate = torch.zeros_like(p_exp_mod)
         if use_exposure_floor:
             alpha = alpha * (1.0 - p_exp_mod)
             if external_p_exposed is not None:
-                thickness = thickness * (1.0 - 0.85 * p_exp_mod)
+                if getattr(self, "use_exposed_exclusion", True):
+                    exp_gate = torch.sigmoid(10.0 * (p_exp_mod - 0.50))
+                    thickness = thickness * (1.0 - 0.92 * exp_gate)
+                else:
+                    thickness = thickness * (1.0 - 0.85 * p_exp_mod)
 
         if self.zero_alpha:
             alpha = torch.zeros_like(thickness)
@@ -458,10 +473,8 @@ class HybridHullEikonalSDF(nn.Module):
                     obb_w = torch.stack(w_list, dim=0)
                 else:
                     obb_w = torch.ones_like(bone_branch)
-                b_sdf = bridged_sdf.squeeze(-1)
-                k_sm = max(float(self.smin_k), 1e-4)
-                h = torch.clamp(0.5 + 0.5 * (b_sdf - bone_branch) / k_sm, 0.0, 1.0)
-                smin_sdf = b_sdf * (1.0 - h) + bone_branch * h - k_sm * h * (1.0 - h)
+                obb_w = obb_w * (1.0 - exp_gate)
+                smin_sdf = smooth_min_sdf(bridged_sdf.squeeze(-1), bone_branch, k=float(self.smin_k))
                 sdf_rms = (1.0 - obb_w) * bone_branch + obb_w * smin_sdf
             else:
                 sdf_rms = bone_branch
