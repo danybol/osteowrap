@@ -148,6 +148,7 @@ def main() -> None:
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/val_exposure_audit"))
+    parser.add_argument("--hf-subpath", default="eval_outputs/val_exposure_audit")
     args = parser.parse_args()
 
     token = os.environ.get("HF_TOKEN")
@@ -278,10 +279,10 @@ def main() -> None:
         api = HfApi(token=token)
         api.upload_folder(
             folder_path=str(args.out_dir),
-            path_in_repo="eval_outputs/val_exposure_audit",
+            path_in_repo=args.hf_subpath,
             repo_id=args.hf_repo,
         )
-        print(f"Uploaded eval_outputs/val_exposure_audit to hf://{args.hf_repo}")
+        print(f"Uploaded {args.hf_subpath} to hf://{args.hf_repo}")
 
 
 if __name__ == "__main__":
