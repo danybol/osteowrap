@@ -110,3 +110,28 @@ def test_ost099_hybrid_sdf_torso_only_forward_and_alpha_gate() -> None:
     assert torch.isfinite(sdf).all()
     # Alpha at distal inter-leg gap must be strongly suppressed (< 0.05)
     assert float(aux["alpha"][0, 1]) < 0.05
+
+
+def test_ost099_vertical_bird_torso_mask() -> None:
+    """Verify 3D-PCA torso mask works when specimen is scanned upright (head-to-tail along Z)."""
+    rng = np.random.default_rng(77)
+    # Upright hollow ribcage centered at (0, 0, 0.1), r=0.35
+    rib = rng.normal(size=(800, 3)).astype(np.float32)
+    rib /= np.linalg.norm(rib, axis=-1, keepdims=True)
+    rib = rib * 0.35 + np.array([0.0, 0.0, 0.10], dtype=np.float32)
+    # Neck + beak at top Z in [0.6, 1.3]
+    head = np.column_stack([rng.normal(0.0, 0.04, 150), rng.normal(0.0, 0.04, 150), rng.uniform(0.6, 1.3, 150)]).astype(np.float32)
+    # Feet/tail at bottom Z in [-1.1, -0.5]
+    feet = np.column_stack([rng.normal(0.0, 0.04, 150), rng.normal(0.0, 0.04, 150), rng.uniform(-1.1, -0.5, 150)]).astype(np.float32)
+
+    pts = torch.from_numpy(np.vstack([rib, head, feet])).unsqueeze(0)
+    mask = compute_torso_core_mask(pts)
+    assert float(mask[0, :800].float().mean()) > 0.70
+    assert float(mask[0, 800:950].float().mean()) < 0.25
+    assert float(mask[0, 950:].float().mean()) < 0.25
+
+    pre = precompute_bridged_volume_rms(pts, grid_res=80, close_radius=0.33, flood_fill=True, torso_only=True)
+    q = torch.tensor([[[0.0, 0.0, 0.10]]], dtype=torch.float32)
+    sdf = compute_bridged_sdf_rms(pts, q, precomputed=pre, torso_only=True)
+    assert float(sdf[0, 0, 0]) < -0.05
+

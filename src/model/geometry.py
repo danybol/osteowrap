@@ -143,8 +143,8 @@ def compute_torso_core_mask(
 ) -> torch.Tensor:
     """OST-099: Identify axial thoracic-pelvic torso core bone points (B, N) in RMS-normalized space.
 
-    Excludes distal/mid limbs, thin tails, necks, jaws, beaks, and tusks so morphological closing
-    only bridges the ribcage/pelvis cavity and never webs exterior air gaps.
+    Uses 3D PCA so both horizontal quadrupeds/bipeds and upright-scanned birds are handled
+    consistently, excluding distal/mid limbs, thin tails, necks, jaws, beaks, and tusks.
     """
     b, n, _ = bone_xyz_rms.shape
     device = bone_xyz_rms.device
@@ -153,21 +153,20 @@ def compute_torso_core_mask(
     for i in range(b):
         if region_ids is not None:
             rid = int(region_ids[i].item())
-            # head_neck (1), forelimb (2), hindlimb (3) have no thoracic-pelvic cavity
             if rid in (1, 2, 3):
                 continue
 
         pts = bone_xyz_rms[i]
-        # 2D XY PCA for antero-posterior (AP) vs medio-lateral (ML) axes
-        xy = pts[:, :2]
-        xy_c = xy - xy.mean(dim=0, keepdim=True)
-        cov = torch.matmul(xy_c.T, xy_c) / max(n - 1, 1)
-        evals, evecs = torch.linalg.eigh(cov)
-        u_ap = evecs[:, 1]
-        u_ml = evecs[:, 0]
+        pts_c = pts - pts.mean(dim=0, keepdim=True)
+        cov = torch.matmul(pts_c.T, pts_c) / max(n - 1, 1)
+        _, evecs = torch.linalg.eigh(cov)
+        u0 = evecs[:, 2]  # Longest 3D principal axis (AP)
+        u1 = evecs[:, 1]
+        u2 = evecs[:, 0]
 
-        ap = torch.matmul(xy_c, u_ap)
-        ml = torch.matmul(xy_c, u_ml)
+        ap = torch.matmul(pts_c, u0)
+        c1 = torch.matmul(pts_c, u1)
+        c2 = torch.matmul(pts_c, u2)
         z = pts[:, 2]
 
         ap_min, ap_max = ap.min(), ap.max()
@@ -178,16 +177,17 @@ def compute_torso_core_mask(
         t_ap = (ap - ap_min) / ap_ext
         z_t = (z - z_min) / z_ext
 
-        # Compact/spherical shapes (e.g. isolated ribcage or thorax_pelvis scan): keep full Z
-        is_compact = (ap_ext < 1.30 * z_ext) or (region_ids is not None and int(region_ids[i].item()) == 4)
-        if is_compact:
-            z_pass = z_t >= 0.05
+        is_vertical = float(u0[2].abs().item()) >= 0.70
+        is_compact = (ap_ext < 1.30 * torch.maximum(c1.max() - c1.min(), c2.max() - c2.min())) or (
+            region_ids is not None and int(region_ids[i].item()) == 4
+        )
+        if is_compact or is_vertical:
+            z_pass = torch.ones(n, dtype=torch.bool, device=device)
         else:
-            # Standing/tall vs prone/flat: include lower ribcage, exclude legs
-            z_thresh = 0.32 if (z_ext / ap_ext) >= 0.25 else 0.16
+            z_thresh = 0.32 if (z_ext / ap_ext) >= 0.25 else 0.15
             z_pass = z_t >= z_thresh
 
-        # Bin along AP axis (16 bins) and measure cross-sectional spread in upper body
+        # Bin along 3D AP axis (16 bins) and measure cross-sectional spread
         n_bins = 16
         spreads = torch.zeros(n_bins, device=device, dtype=pts.dtype)
         for k in range(n_bins):
@@ -196,17 +196,16 @@ def compute_torso_core_mask(
             in_bin = z_pass & (t_ap >= lo_k) & (t_ap <= hi_k if k == n_bins - 1 else t_ap < hi_k)
             cnt = int(in_bin.sum().item())
             if cnt >= max(6, n // 128):
-                ml_std = ml[in_bin].std(unbiased=False)
-                z_std = z[in_bin].std(unbiased=False)
+                s1 = c1[in_bin].std(unbiased=False)
+                s2 = c2[in_bin].std(unbiased=False)
                 density_w = min(1.0, cnt / max(n / 24.0, 1.0))
-                spreads[k] = torch.sqrt(ml_std**2 + z_std**2) * density_w
+                spreads[k] = torch.sqrt(s1**2 + s2**2) * density_w
 
         max_sp = spreads.max()
         if max_sp <= 1e-5:
             masks[i] = z_pass
             continue
 
-        # Keep contiguous core bins with >= 30% of peak spread, expanded by 1 bin on each end to include ribcage caps
         core_bins = spreads >= (0.30 * max_sp)
         if not is_compact:
             core_bins[0] = False
@@ -232,33 +231,28 @@ def compute_torso_core_mask(
     return masks
 
 
-def _compute_torso_obb(pts_torso: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute 2D-PCA oriented bounding box (mean_xy, u_ap, u_ml, obb_min, obb_max) for torso points."""
-    xy = pts_torso[:, :2]
-    mean_xy = xy.mean(dim=0)
-    xy_c = xy - mean_xy.unsqueeze(0)
-    cov = torch.matmul(xy_c.T, xy_c) / max(pts_torso.shape[0] - 1, 1)
+def _compute_torso_obb(pts_torso: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute 3D-PCA oriented bounding box (mean_xyz, evecs, obb_min, obb_max) for torso points."""
+    mean_xyz = pts_torso.mean(dim=0)
+    c = pts_torso - mean_xyz.unsqueeze(0)
+    cov = torch.matmul(c.T, c) / max(pts_torso.shape[0] - 1, 1)
     _, evecs = torch.linalg.eigh(cov)
-    u_ap = evecs[:, 1]
-    u_ml = evecs[:, 0]
-    q_loc = torch.stack([torch.matmul(xy_c, u_ap), torch.matmul(xy_c, u_ml), pts_torso[:, 2]], dim=-1)
-    return mean_xy, u_ap, u_ml, q_loc.min(dim=0).values, q_loc.max(dim=0).values
+    q_loc = torch.matmul(c, evecs)
+    return mean_xyz, evecs, q_loc.min(dim=0).values, q_loc.max(dim=0).values
 
 
 def compute_torso_obb_weight(
     query_xyz_rms: torch.Tensor,
-    torso_obb: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
+    torso_obb: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
     falloff: float = 0.22,
 ) -> torch.Tensor:
     """Return smooth weight in [0, 1]: exact 1.0 inside torso OBB, decaying linearly to 0.0 at `falloff` outside."""
     if torso_obb is None:
         return torch.zeros(query_xyz_rms.shape[0], device=query_xyz_rms.device, dtype=query_xyz_rms.dtype)
-    mean_xy, u_ap, u_ml, obb_min, obb_max = torso_obb
-    xy_c = query_xyz_rms[:, :2] - mean_xy.unsqueeze(0)
-    q_loc = torch.stack([torch.matmul(xy_c, u_ap), torch.matmul(xy_c, u_ml), query_xyz_rms[:, 2]], dim=-1)
+    mean_xyz, evecs, obb_min, obb_max = torso_obb
+    q_loc = torch.matmul(query_xyz_rms - mean_xyz.unsqueeze(0), evecs)
     d_out = torch.clamp(torch.maximum(obb_min.unsqueeze(0) - q_loc, q_loc - obb_max.unsqueeze(0)), min=0.0)
-    d_obb = torch.sqrt((d_out**2).sum(dim=-1) + 1e-12) - 1e-6
-    d_obb = d_obb.clamp(min=0.0)
+    d_obb = (torch.sqrt((d_out**2).sum(dim=-1) + 1e-12) - 1e-6).clamp(min=0.0)
     return torch.clamp(1.0 - d_obb / max(falloff, 1e-4), 0.0, 1.0)
 
 
