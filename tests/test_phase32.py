@@ -89,3 +89,38 @@ def test_external_p_exposed_wiring() -> None:
         assert torch.isfinite(sdf_ext).all()
         assert not torch.allclose(sdf_ext, sdf_zero)
 
+
+def test_ost095_gate_thickness_by_alpha():
+    """OST-095: gate_thickness_by_alpha avoids double-counting thickness on bridged_sdf."""
+    import torch
+    from src.model.hybrid_sdf import HybridHullEikonalSDF
+
+    torch.manual_seed(0)
+    m = HybridHullEikonalSDF(
+        num_freqs=3,
+        bridged_grid_res=24,
+        min_thickness=0.002,
+        gate_thickness_by_alpha=True,
+    )
+    assert hasattr(m, "bridged_head")
+    bone = torch.randn(1, 64, 6) * 0.3
+    q = torch.randn(1, 16, 3) * 0.5
+    q.requires_grad_(True)
+    pred_sdf, ctx = m(bone, q, return_stats=True)
+    assert pred_sdf.shape == (1, 16)
+    assert torch.isfinite(pred_sdf).all()
+    pred_sdf.sum().backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+
+    # Force alpha -> 1 and verify bridged_head can produce both positive and negative adjustments
+    # without adding min_thickness/max_thickness on top of bridged_sdf.
+    with torch.no_grad():
+        m.alpha_head[-1].bias.fill_(20.0)
+        m.head[-1].bias.fill_(10.0)  # thickness ~ max_thickness (0.65)
+        m.bridged_head[-1].weight.zero_()
+        m.bridged_head[-1].bias.zero_()  # bridged_delta = 0
+        sdf_gated, aux = m.decode_queries(ctx, q.detach(), use_exposure_floor=False, return_aux=True)
+        expected = aux["bridged_sdf"] * ctx["rms"].squeeze(-1)
+        assert torch.allclose(sdf_gated, expected, atol=1e-4)
+
+

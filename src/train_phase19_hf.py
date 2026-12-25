@@ -190,14 +190,25 @@ def train_cvae_sdf(
     exp_pos_weight: float = 35.0,
     exp_focal_gamma: float = 2.0,
     exp_loss_w: float = 0.12,
+    min_thickness: float = 0.002,
+    gate_thickness_by_alpha: bool = True,
+    under_weight: float = 1.0,
 ):
     model = (
-        HybridHullEikonalSDF(num_freqs=num_freqs, bridged_grid_res=bridged_grid_res).to(device)
+        HybridHullEikonalSDF(
+            num_freqs=num_freqs,
+            bridged_grid_res=bridged_grid_res,
+            min_thickness=min_thickness,
+            gate_thickness_by_alpha=gate_thickness_by_alpha,
+        ).to(device)
         if hybrid
         else CVAEEikonalSDF(num_freqs=num_freqs).to(device)
     )
     arch_label = "hybrid_sdf" if hybrid else "cvae_sdf"
-    print(f"Arch={arch_label} | Params={model.count_parameters():,} | num_freqs={num_freqs} | bridged_res={bridged_grid_res}")
+    print(
+        f"Arch={arch_label} | Params={model.count_parameters():,} | num_freqs={num_freqs} "
+        f"| bridged_res={bridged_grid_res} | min_t={min_thickness} | gate_t={gate_thickness_by_alpha} | under_w={under_weight}"
+    )
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
 
@@ -211,7 +222,7 @@ def train_cvae_sdf(
         total_loss = 0.0
         kl_target = 0.002 if hybrid else 0.005
         kl_w = kl_target * min(1.0, max(0.0, (epoch - 5) / 25.0))
-        under_w = 1.35 if hybrid else 1.0
+        under_w = under_weight if hybrid else 1.0
 
         for (
             bone_in,
@@ -723,6 +734,9 @@ def main() -> None:
     parser.add_argument("--exp-focal-gamma", type=float, default=2.0)
     parser.add_argument("--exp-loss-w", type=float, default=0.12)
     parser.add_argument("--oversample-large", action="store_true", help="Oversample large-bodied / quadruped specimens 2.5x")
+    parser.add_argument("--min-thickness", type=float, default=0.002, help="Minimum non-exposed thickness in RMS units")
+    parser.add_argument("--under-weight", type=float, default=1.0, help="Asymmetric penalty for under-predicting interior SDF")
+    parser.add_argument("--no-gate-thickness", action="store_true", help="Disable OST-095 alpha-gated thickness + signed bridged residual")
     parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
@@ -772,12 +786,16 @@ def main() -> None:
         )
         prefix = "osteowrap-cvae-sdf"
     elif args.arch == "hybrid_sdf":
+        gate_t = not args.no_gate_thickness
         model_kwargs["bridged_grid_res"] = args.bridged_grid_res
+        model_kwargs["min_thickness"] = args.min_thickness
+        model_kwargs["gate_thickness_by_alpha"] = gate_t
         model, best_val = train_cvae_sdf(
             train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
             hybrid=True, num_freqs=args.num_freqs, bridged_grid_res=args.bridged_grid_res,
             smooth_w=args.smooth_w, alpha_smooth_w=args.alpha_smooth_w, void_w=args.void_w,
             exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
+            min_thickness=args.min_thickness, gate_thickness_by_alpha=gate_t, under_weight=args.under_weight,
         )
         prefix = "osteowrap-hybrid-sdf"
     elif args.arch == "shell_sdf":

@@ -37,6 +37,7 @@ class HybridHullEikonalSDF(nn.Module):
         min_thickness: float = 0.015,
         max_thickness: float = 0.65,
         bridged_grid_res: int = 80,
+        gate_thickness_by_alpha: bool = False,
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
@@ -45,6 +46,7 @@ class HybridHullEikonalSDF(nn.Module):
         self.min_thickness = min_thickness
         self.max_thickness = max_thickness
         self.bridged_grid_res = bridged_grid_res
+        self.gate_thickness_by_alpha = gate_thickness_by_alpha
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(d_model=d_model, num_anchors=num_tokens)
         self.clade_embed = nn.Embedding(num_clades, d_model)
@@ -120,6 +122,12 @@ class HybridHullEikonalSDF(nn.Module):
             nn.GELU(),
             nn.Linear(d_model, 1),
         )
+        if gate_thickness_by_alpha:
+            self.bridged_head = nn.Sequential(
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                nn.Linear(d_model, 1),
+            )
         # OST-039: Privileged CT-intensity Density, Material, and Exposure heads (geometry-only input)
         self.density_head = nn.Sequential(
             nn.LayerNorm(d_model),
@@ -308,8 +316,16 @@ class HybridHullEikonalSDF(nn.Module):
             alpha = torch.where(near_prot, torch.zeros_like(alpha), alpha)
             thickness = torch.where(near_prot, torch.zeros_like(thickness), thickness)
 
-        base_sdf = (1.0 - alpha) * min_bone_dist.squeeze(-1) + alpha * bridged_sdf.squeeze(-1)
-        sdf_rms = base_sdf - thickness
+        if self.gate_thickness_by_alpha:
+            bone_branch = min_bone_dist.squeeze(-1) - thickness
+            bridged_delta = 0.15 * torch.tanh(self.bridged_head(q_tok).squeeze(-1))
+            if use_exposure_floor:
+                bridged_delta = bridged_delta * (1.0 - 0.85 * p_exp_mod)
+            bridged_branch = bridged_sdf.squeeze(-1) - bridged_delta
+            sdf_rms = (1.0 - alpha) * bone_branch + alpha * bridged_branch
+        else:
+            base_sdf = (1.0 - alpha) * min_bone_dist.squeeze(-1) + alpha * bridged_sdf.squeeze(-1)
+            sdf_rms = base_sdf - thickness
         pred_sdf = sdf_rms * ctx["rms"].squeeze(-1)
 
         if return_aux:
