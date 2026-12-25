@@ -195,7 +195,7 @@ def compute_torso_core_mask(
         if is_compact or is_vertical:
             z_pass = torch.ones(n, dtype=torch.bool, device=device)
         else:
-            z_thresh = 0.32 if (z_ext / ap_ext) >= 0.25 else 0.15
+            z_thresh = 0.42 if (z_ext / ap_ext) >= 0.25 else 0.15
             z_pass = z_t >= z_thresh
 
         # Bin along 3D AP axis (16 bins) and measure cross-sectional spread
@@ -217,7 +217,7 @@ def compute_torso_core_mask(
             masks[i] = z_pass
             continue
 
-        core_bins = spreads >= (0.30 * max_sp)
+        core_bins = spreads >= (0.35 * max_sp)
         if not is_compact:
             core_bins[0] = False
             core_bins[-1] = False
@@ -225,9 +225,6 @@ def compute_torso_core_mask(
             nz_b = torch.nonzero(core_bins, as_tuple=False).squeeze(-1)
             k_lo = int(nz_b.min().item())
             k_hi = int(nz_b.max().item())
-            if not is_compact:
-                k_lo = max(1, k_lo - 1)
-                k_hi = min(n_bins - 2, k_hi + 1)
             core_bins[k_lo : k_hi + 1] = True
         else:
             core_bins = spreads >= (0.25 * max_sp)
@@ -257,7 +254,7 @@ def _compute_torso_obb(pts_torso: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 def compute_torso_obb_weight(
     query_xyz_rms: torch.Tensor,
     torso_obb: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None,
-    falloff: float = 0.22,
+    falloff: float = 0.08,
 ) -> torch.Tensor:
     """Return smooth weight in [0, 1]: exact 1.0 inside torso OBB, decaying linearly to 0.0 at `falloff` outside."""
     if torso_obb is None:
