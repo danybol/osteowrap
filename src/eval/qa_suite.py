@@ -544,6 +544,11 @@ def check_cross_section_limb_separation(
             "status": "WARN",
         }
 
+    if len(skin.faces) > 10000:
+        import fast_simplification
+        v_s, f_s = fast_simplification.simplify(skin.vertices, skin.faces, target_reduction=1.0 - 10000.0 / len(skin.faces))
+        skin = trimesh.Trimesh(vertices=v_s, faces=f_s, process=True)
+
     z_min, z_max = float(b_pts[:, 2].min()), float(b_pts[:, 2].max())
     z_ext = z_max - z_min
     if z_ext < 1e-5:
@@ -650,6 +655,11 @@ def check_air_gap_webbing(
 
     if len(pts) < 32 or len(skin.faces) < 4:
         return {"air_gap_pairs_evaluated": 0, "air_gap_webbing_rate": 0.0, "status": "WARN"}
+
+    if len(skin.faces) > 10000:
+        import fast_simplification
+        v_s, f_s = fast_simplification.simplify(skin.vertices, skin.faces, target_reduction=1.0 - 10000.0 / len(skin.faces))
+        skin = trimesh.Trimesh(vertices=v_s, faces=f_s, process=True)
 
     ext = pts.max(axis=0) - pts.min(axis=0)
     max_ext = float(ext.max())

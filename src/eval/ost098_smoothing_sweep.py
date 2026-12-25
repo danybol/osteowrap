@@ -194,6 +194,11 @@ def main() -> None:
                     if (mode, sig, taub) in vis_key_configs:
                         row_vis["meshes"][(mode, sig, taub)] = (m, results[cfg][spec["slug"]])
         vis_fossils.append(row_vis)
+        import gc
+        del grids, full_chunks, a0_chunks
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     # 2. Birds
     for bid in BIRD_IDS:

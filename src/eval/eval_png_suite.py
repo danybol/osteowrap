@@ -721,6 +721,11 @@ def run_full_eval_suite(
         )
         metrics_report[spec["slug"]] = compute_mesh_metrics(b_norm, skin)
         print(f"[{spec['slug']}] QA={qa_report[spec['slug']]['overall_status']} | faces={len(skin.faces)} | wt={skin.is_watertight}")
+        import gc
+        del sdf_grid, preds, skin
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     (out_dir / "ost052_qa_report.json").write_text(json.dumps(qa_report, indent=2))
     md_text = format_qa_markdown(qa_report)

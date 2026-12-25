@@ -331,6 +331,7 @@ class HybridHullEikonalSDF(nn.Module):
         if return_aux:
             aux = {
                 "alpha": alpha,
+                "thickness": thickness,
                 "min_bone_dist": min_bone_dist.squeeze(-1),
                 "bridged_sdf": bridged_sdf.squeeze(-1),
                 "pred_density": torch.sigmoid(self.density_head(q_tok).squeeze(-1)),
