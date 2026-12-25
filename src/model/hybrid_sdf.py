@@ -389,7 +389,7 @@ class HybridHullEikonalSDF(nn.Module):
 
         if self.gate_thickness_by_alpha:
             bone_branch = min_bone_dist.squeeze(-1) - thickness
-            bridged_delta = 0.15 * torch.tanh(self.bridged_head(q_tok).squeeze(-1))
+            bridged_delta = 0.15 * torch.tanh(self.bridged_head(q_tok_local).squeeze(-1))
             if use_exposure_floor:
                 bridged_delta = bridged_delta * (1.0 - 0.85 * p_exp_mod)
             bridged_branch = bridged_sdf.squeeze(-1) - bridged_delta
