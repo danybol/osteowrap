@@ -202,6 +202,8 @@ def train_cvae_sdf(
     roi_query_frac: float = 0.0,
     query_mode: str = "pe_bypass",
     zero_alpha: bool = False,
+    smin_fallback: bool = False,
+    smin_k: float = 0.08,
 ):
     model = (
         HybridHullEikonalSDF(
@@ -216,6 +218,8 @@ def train_cvae_sdf(
             local_knn_k=local_knn_k,
             query_mode=query_mode,
             zero_alpha=zero_alpha,
+            smin_fallback=smin_fallback,
+            smin_k=smin_k,
         ).to(device)
         if hybrid
         else CVAEEikonalSDF(num_freqs=num_freqs, num_tokens=num_tokens).to(device)
@@ -794,6 +798,8 @@ def main() -> None:
     parser.add_argument("--local-knn-k", type=int, default=24, help="k neighbors for OST-104 local kNN bypass")
     parser.add_argument("--query-mode", choices=["pe_bypass", "unified_knn", "two_stage_knn"], default="pe_bypass", help="Phase 40 query token initialization/decoding mode")
     parser.add_argument("--zero-alpha", action="store_true", help="Zero-Alpha Single-Head Residual SDF (input-only cavity features)")
+    parser.add_argument("--smin-fallback", action="store_true", help="OST-109: Conditional Eikonal-safe smin fallback inside torso OBB")
+    parser.add_argument("--smin-k", type=float, default=0.08, help="Smooth-union k for OST-109 smin fallback")
     parser.add_argument("--roi-query-frac", type=float, default=0.0, help="Fraction of batch queries from near-surface peripheral/exposed ROI")
     parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
@@ -855,6 +861,8 @@ def main() -> None:
         model_kwargs["local_knn_k"] = args.local_knn_k
         model_kwargs["query_mode"] = args.query_mode
         model_kwargs["zero_alpha"] = args.zero_alpha
+        model_kwargs["smin_fallback"] = args.smin_fallback
+        model_kwargs["smin_k"] = args.smin_k
         model, best_val = train_cvae_sdf(
             train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
             hybrid=True, num_freqs=args.num_freqs, bridged_grid_res=args.bridged_grid_res,
@@ -870,6 +878,8 @@ def main() -> None:
             roi_query_frac=args.roi_query_frac,
             query_mode=args.query_mode,
             zero_alpha=args.zero_alpha,
+            smin_fallback=args.smin_fallback,
+            smin_k=args.smin_k,
         )
         prefix = "osteowrap-hybrid-sdf"
     elif args.arch == "shell_sdf":

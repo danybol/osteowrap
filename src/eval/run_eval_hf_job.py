@@ -39,6 +39,8 @@ def main() -> None:
     parser.add_argument("--smooth-sdf-sigma", type=float, default=0.0)
     parser.add_argument("--taubin-iters", type=int, default=0)
     parser.add_argument("--bone-sampling", choices=["uniform", "curvature"], default="uniform")
+    parser.add_argument("--smin-fallback", action="store_true")
+    parser.add_argument("--smin-k", type=float, default=0.08)
     args = parser.parse_args()
 
     token = os.environ.get("HF_TOKEN")
@@ -70,6 +72,8 @@ def main() -> None:
         taubin_iters=args.taubin_iters,
         bone_sampling=args.bone_sampling,
         exposure_ckpt_path=exp_ckpt_path,
+        smin_fallback=args.smin_fallback,
+        smin_k=args.smin_k,
     )
 
     if token:

@@ -518,6 +518,8 @@ def run_full_eval_suite(
     taubin_iters: int = 0,
     bone_sampling: str = "uniform",
     exposure_ckpt_path: Path | None = None,
+    smin_fallback: bool = False,
+    smin_k: float = 0.08,
 ) -> dict[str, Any]:
     """Run OST-047 overviews/closeups + OST-046 exposure + OST-052/055/063 automated QA across all available targets."""
     from scipy.ndimage import gaussian_filter
@@ -535,6 +537,9 @@ def run_full_eval_suite(
     else:
         model = HybridHullEikonalSDF(**model_kwargs).to(device)
     model.load_state_dict(state["model_state_dict"])
+    if smin_fallback and hasattr(model, "smin_fallback"):
+        model.smin_fallback = True
+        model.smin_k = float(smin_k)
     model.eval()
 
     exposure_model: StandaloneBoneExposureNet | None = None

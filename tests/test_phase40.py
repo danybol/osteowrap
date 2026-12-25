@@ -67,3 +67,22 @@ def test_ost113_two_stage_knn_forward_and_eikonal_grad() -> None:
     eikonal = ((grad.norm(dim=-1) - 1.0) ** 2).mean()
     eikonal.backward()
     assert q.grad is not None and torch.isfinite(q.grad).all()
+
+
+def test_ost109_smin_fallback_eikonal_safe() -> None:
+    model = _make_model("unified_knn")
+    model.zero_alpha = True
+    model.smin_fallback = True
+    model.smin_k = 0.08
+    bone = torch.randn(1, 256, 6)
+    bone[..., 3:] = torch.nn.functional.normalize(bone[..., 3:], dim=-1)
+    ctx = model.encode_context(bone, sample_z=False)
+    q = torch.randn(1, 32, 3, requires_grad=True)
+    sdf, aux = model.decode_queries(ctx, q, return_aux=True)
+    assert sdf.shape == (1, 32)
+    assert torch.isfinite(sdf).all()
+    grad = torch.autograd.grad(sdf.sum(), q, create_graph=True)[0]
+    eikonal = ((grad.norm(dim=-1) - 1.0) ** 2).mean()
+    eikonal.backward()
+    assert q.grad is not None and torch.isfinite(q.grad).all()
+

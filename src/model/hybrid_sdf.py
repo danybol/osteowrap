@@ -46,6 +46,8 @@ class HybridHullEikonalSDF(nn.Module):
         local_knn_k: int = 24,
         query_mode: str = "pe_bypass",
         zero_alpha: bool = False,
+        smin_fallback: bool = False,
+        smin_k: float = 0.08,
     ) -> None:
         super().__init__()
         if query_mode not in ("pe_bypass", "unified_knn", "two_stage_knn"):
@@ -63,6 +65,8 @@ class HybridHullEikonalSDF(nn.Module):
         self.local_knn_k = local_knn_k
         self.query_mode = query_mode
         self.zero_alpha = zero_alpha
+        self.smin_fallback = smin_fallback
+        self.smin_k = smin_k
         self.pe_progress: float = 1.0
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(
@@ -443,7 +447,24 @@ class HybridHullEikonalSDF(nn.Module):
             thickness = torch.where(near_prot, torch.zeros_like(thickness), thickness)
 
         if self.zero_alpha:
-            sdf_rms = min_bone_dist.squeeze(-1) - thickness
+            bone_branch = min_bone_dist.squeeze(-1) - thickness
+            if self.smin_fallback:
+                from src.model.geometry import compute_torso_obb_weight
+
+                bvol = ctx.get("bridged_vol")
+                t_obbs = bvol.get("torso_obbs") if bvol is not None else None
+                if t_obbs is not None:
+                    w_list = [compute_torso_obb_weight(q_rms[bi], t_obbs[bi]).to(bone_branch.dtype) for bi in range(q_rms.shape[0])]
+                    obb_w = torch.stack(w_list, dim=0)
+                else:
+                    obb_w = torch.ones_like(bone_branch)
+                b_sdf = bridged_sdf.squeeze(-1)
+                k_sm = max(float(self.smin_k), 1e-4)
+                h = torch.clamp(0.5 + 0.5 * (b_sdf - bone_branch) / k_sm, 0.0, 1.0)
+                smin_sdf = b_sdf * (1.0 - h) + bone_branch * h - k_sm * h * (1.0 - h)
+                sdf_rms = (1.0 - obb_w) * bone_branch + obb_w * smin_sdf
+            else:
+                sdf_rms = bone_branch
         elif self.gate_thickness_by_alpha:
             bone_branch = min_bone_dist.squeeze(-1) - thickness
             bridged_delta = 0.15 * torch.tanh(self.bridged_head(q_tok_local).squeeze(-1))
