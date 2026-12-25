@@ -306,6 +306,11 @@ def precompute_bridged_volume_rms(
 
     occ = (F.conv3d(occ, sphere, padding=r_vox) > 0.5).to(dtype)
     if flood_fill:
+        if torso_only:
+            in_x = occ.cummax(dim=2).values * occ.flip(2).cummax(dim=2).values.flip(2)
+            in_y = occ.cummax(dim=3).values * occ.flip(3).cummax(dim=3).values.flip(3)
+            in_z = occ.cummax(dim=4).values * occ.flip(4).cummax(dim=4).values.flip(4)
+            occ = torch.maximum(occ, ((in_x + in_y + in_z) >= 2.0).to(dtype))
         occ = _flood_fill_interior_holes(occ)
     occ = (F.conv3d(occ, sphere, padding=r_vox) >= (sphere_sum - 0.5)).to(dtype)
 
