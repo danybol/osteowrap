@@ -45,6 +45,7 @@ class HybridHullEikonalSDF(nn.Module):
         use_local_knn_bypass: bool = False,
         local_knn_k: int = 24,
         query_mode: str = "pe_bypass",
+        zero_alpha: bool = False,
     ) -> None:
         super().__init__()
         if query_mode not in ("pe_bypass", "unified_knn", "two_stage_knn"):
@@ -61,6 +62,7 @@ class HybridHullEikonalSDF(nn.Module):
         self.use_local_knn_bypass = use_local_knn_bypass
         self.local_knn_k = local_knn_k
         self.query_mode = query_mode
+        self.zero_alpha = zero_alpha
         self.pe_progress: float = 1.0
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(
@@ -419,7 +421,9 @@ class HybridHullEikonalSDF(nn.Module):
             if external_p_exposed is not None:
                 thickness = thickness * (1.0 - 0.85 * p_exp_mod)
 
-        if self.torso_only_bridged:
+        if self.zero_alpha:
+            alpha = torch.zeros_like(thickness)
+        elif self.torso_only_bridged:
             from src.model.geometry import compute_torso_obb_weight
 
             bvol = ctx.get("bridged_vol")
@@ -438,7 +442,9 @@ class HybridHullEikonalSDF(nn.Module):
             alpha = torch.where(near_prot, torch.zeros_like(alpha), alpha)
             thickness = torch.where(near_prot, torch.zeros_like(thickness), thickness)
 
-        if self.gate_thickness_by_alpha:
+        if self.zero_alpha:
+            sdf_rms = min_bone_dist.squeeze(-1) - thickness
+        elif self.gate_thickness_by_alpha:
             bone_branch = min_bone_dist.squeeze(-1) - thickness
             bridged_delta = 0.15 * torch.tanh(self.bridged_head(q_tok_local).squeeze(-1))
             if use_exposure_floor:

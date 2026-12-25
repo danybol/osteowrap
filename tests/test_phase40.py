@@ -21,11 +21,13 @@ def _make_model(query_mode: str) -> HybridHullEikonalSDF:
         gate_thickness_by_alpha=True,
         local_knn_k=16,
         query_mode=query_mode,
+        zero_alpha=True,
     )
 
 
 def test_ost111_unified_knn_low_pass_pe_and_shapes() -> None:
     model = _make_model("unified_knn")
+    assert model.zero_alpha is True
     assert model._query_pe_freqs == 2
     assert model.query_embed[0].in_features == 3 + 3 * 2 * 2 + 2 + 3
 
@@ -37,6 +39,7 @@ def test_ost111_unified_knn_low_pass_pe_and_shapes() -> None:
 
     assert sdf.shape == (2, 32)
     assert aux["alpha"].shape == (2, 32)
+    assert torch.all(aux["alpha"] == 0.0)
     assert aux["thickness"].shape == (2, 32)
     assert torch.isfinite(sdf).all()
 
