@@ -107,7 +107,7 @@ def main() -> None:
     ap.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/ost098_smoothing_sweep"))
     ap.add_argument("--hf-subpath", default="eval_outputs/ost098_smoothing_sweep")
-    ap.add_argument("--fossil-res", type=int, default=144)
+    ap.add_argument("--fossil-res", type=int, default=112)
     ap.add_argument("--bird-res", type=int, default=96)
     args = ap.parse_args()
 
@@ -181,9 +181,10 @@ def main() -> None:
                     if m is None:
                         continue
                     sr = check_surface_roughness(m)
-                    ls = check_cross_section_limb_separation(b_norm, m, b_pts=b_pts)
-                    aw = check_air_gap_webbing(b_norm, m, b_pts=b_pts)
-                    cb = check_cavity_bridging(b_norm, m, b_pts=b_pts)
+                    m_qa = _decimate(m, 6000)
+                    ls = check_cross_section_limb_separation(b_norm, m_qa, b_pts=b_pts)
+                    aw = check_air_gap_webbing(b_norm, m_qa, b_pts=b_pts)
+                    cb = check_cavity_bridging(b_norm, m_qa, b_pts=b_pts)
                     results.setdefault(cfg, {})[spec["slug"]] = {
                         "laplacian_energy": sr["laplacian_energy_mean"],
                         "limb_sep": ls["limb_separation_ratio"],
@@ -193,6 +194,7 @@ def main() -> None:
                     }
                     if (mode, sig, taub) in vis_key_configs:
                         row_vis["meshes"][(mode, sig, taub)] = (m, results[cfg][spec["slug"]])
+        print(f"[OST-098] Finished fossil {spec['slug']}", flush=True)
         vis_fossils.append(row_vis)
         import gc
         del grids, full_chunks, a0_chunks
