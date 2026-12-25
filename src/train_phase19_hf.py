@@ -200,6 +200,7 @@ def train_cvae_sdf(
     use_local_knn_bypass: bool = False,
     local_knn_k: int = 24,
     roi_query_frac: float = 0.0,
+    query_mode: str = "pe_bypass",
 ):
     model = (
         HybridHullEikonalSDF(
@@ -212,13 +213,14 @@ def train_cvae_sdf(
             anchor_sampling=anchor_sampling,
             use_local_knn_bypass=use_local_knn_bypass,
             local_knn_k=local_knn_k,
+            query_mode=query_mode,
         ).to(device)
         if hybrid
         else CVAEEikonalSDF(num_freqs=num_freqs, num_tokens=num_tokens).to(device)
     )
     arch_label = "hybrid_sdf" if hybrid else "cvae_sdf"
     print(
-        f"Arch={arch_label} | Params={model.count_parameters():,} | num_tokens={num_tokens}({anchor_sampling}) "
+        f"Arch={arch_label} | Params={model.count_parameters():,} | query_mode={query_mode} | num_tokens={num_tokens}({anchor_sampling}) "
         f"| num_freqs={num_freqs}(anneal={pe_anneal}) | knn_bypass={use_local_knn_bypass}(k={local_knn_k}) "
         f"| roi_q={roi_query_frac} | bridged_res={bridged_grid_res} | min_t={min_thickness} "
         f"| gate_t={gate_thickness_by_alpha} | under_w={under_weight} | torso_only={torso_only_bridged}"
@@ -786,6 +788,7 @@ def main() -> None:
     parser.add_argument("--pe-anneal", action="store_true", help="OST-103 coarse-to-fine PE annealing for freqs >= 4")
     parser.add_argument("--use-local-knn-bypass", action="store_true", help="OST-104 local high-res kNN geometry bypass")
     parser.add_argument("--local-knn-k", type=int, default=24, help="k neighbors for OST-104 local kNN bypass")
+    parser.add_argument("--query-mode", choices=["pe_bypass", "unified_knn", "two_stage_knn"], default="pe_bypass", help="Phase 40 query token initialization/decoding mode")
     parser.add_argument("--roi-query-frac", type=float, default=0.0, help="Fraction of batch queries from near-surface peripheral/exposed ROI")
     parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
@@ -845,6 +848,7 @@ def main() -> None:
         model_kwargs["anchor_sampling"] = args.anchor_sampling
         model_kwargs["use_local_knn_bypass"] = args.use_local_knn_bypass
         model_kwargs["local_knn_k"] = args.local_knn_k
+        model_kwargs["query_mode"] = args.query_mode
         model, best_val = train_cvae_sdf(
             train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
             hybrid=True, num_freqs=args.num_freqs, bridged_grid_res=args.bridged_grid_res,
@@ -858,6 +862,7 @@ def main() -> None:
             use_local_knn_bypass=args.use_local_knn_bypass,
             local_knn_k=args.local_knn_k,
             roi_query_frac=args.roi_query_frac,
+            query_mode=args.query_mode,
         )
         prefix = "osteowrap-hybrid-sdf"
     elif args.arch == "shell_sdf":

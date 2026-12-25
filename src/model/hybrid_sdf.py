@@ -44,8 +44,11 @@ class HybridHullEikonalSDF(nn.Module):
         anchor_sampling: str = "uniform",
         use_local_knn_bypass: bool = False,
         local_knn_k: int = 24,
+        query_mode: str = "pe_bypass",
     ) -> None:
         super().__init__()
+        if query_mode not in ("pe_bypass", "unified_knn", "two_stage_knn"):
+            raise ValueError(f"Unsupported query_mode: {query_mode!r}")
         self.num_tokens = num_tokens
         self.num_freqs = num_freqs
         self.z_dim = z_dim
@@ -57,6 +60,7 @@ class HybridHullEikonalSDF(nn.Module):
         self.anchor_sampling = anchor_sampling
         self.use_local_knn_bypass = use_local_knn_bypass
         self.local_knn_k = local_knn_k
+        self.query_mode = query_mode
         self.pe_progress: float = 1.0
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(
@@ -112,7 +116,9 @@ class HybridHullEikonalSDF(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_encoder_layers, enable_nested_tensor=False)
 
-        pos_dim = 3 + 3 * 2 * num_freqs
+        eff_query_freqs = num_freqs if query_mode == "pe_bypass" else min(num_freqs, 2)
+        self._query_pe_freqs = eff_query_freqs
+        pos_dim = 3 + 3 * 2 * eff_query_freqs
         # Query features: pos_enc(q_rms) + min_bone_dist + bridged_sdf + local_q(3)
         self.query_embed = nn.Sequential(
             nn.Linear(pos_dim + 2 + 3, d_model),
@@ -162,25 +168,36 @@ class HybridHullEikonalSDF(nn.Module):
         nn.init.zeros_(self.bone_exp_proj.weight)
         nn.init.zeros_(self.bone_exp_proj.bias)
 
-        # OST-104: Local high-res kNN geometry bypass from raw bone cloud
-        if use_local_knn_bypass:
+        # OST-104 / OST-111 / OST-113: Local high-res kNN geometry encoder
+        if use_local_knn_bypass or query_mode in ("unified_knn", "two_stage_knn"):
             self.local_knn_mlp = nn.Sequential(
                 nn.Linear(8, 64),
                 nn.LayerNorm(64),
                 nn.GELU(),
                 nn.Linear(64, d_model),
             )
-            self.local_knn_proj = nn.Linear(d_model, d_model)
-            nn.init.zeros_(self.local_knn_proj.weight)
-            nn.init.zeros_(self.local_knn_proj.bias)
+            if query_mode == "pe_bypass":
+                self.local_knn_proj = nn.Linear(d_model, d_model)
+                nn.init.zeros_(self.local_knn_proj.weight)
+                nn.init.zeros_(self.local_knn_proj.bias)
+            elif query_mode == "unified_knn":
+                self.local_knn_proj = nn.Sequential(
+                    nn.Linear(d_model, d_model),
+                    nn.LayerNorm(d_model),
+                )
+            elif query_mode == "two_stage_knn":
+                self.local_cross_attn = CrossAttentionBlock(
+                    d_model=d_model, nhead=nhead, dim_feedforward=dim_feedforward
+                )
 
     def set_pe_progress(self, progress: float) -> None:
         self.pe_progress = float(max(0.0, min(1.0, progress)))
 
-    def _encode_pos(self, xyz: torch.Tensor) -> torch.Tensor:
+    def _encode_pos(self, xyz: torch.Tensor, max_freqs: int | None = None) -> torch.Tensor:
+        freqs = self.num_freqs if max_freqs is None else max_freqs
         feats = [xyz]
-        n_high = max(self.num_freqs - 4, 1)
-        for i in range(self.num_freqs):
+        n_high = max(freqs - 4, 1)
+        for i in range(freqs):
             freq = (2.0**i) * torch.pi * xyz
             if i >= 4 and self.pe_progress < 1.0:
                 alpha_i = max(0.0, min(1.0, (self.pe_progress - 0.25) / 0.40 * n_high - (i - 4)))
@@ -322,7 +339,52 @@ class HybridHullEikonalSDF(nn.Module):
         nn_frame = ctx["anchor_frames"][b_idx, nn_idx]
         local_q = torch.einsum("bqj,bqji->bqi", q_rms - nn_anchor, nn_frame)
 
-        q_tok = self.query_embed(torch.cat([self._encode_pos(q_rms), min_bone_dist, bridged_sdf, local_q], dim=-1))
+        q_pe = self._encode_pos(q_rms, max_freqs=self._query_pe_freqs)
+        q_tok = self.query_embed(torch.cat([q_pe, min_bone_dist, bridged_sdf, local_q], dim=-1))
+
+        def _extract_knn_raw_chunk(qc: torch.Tensor) -> torch.Tensor:
+            b_xyz = ctx["b_xyz_rms"]
+            b_nrm = ctx["b_nrm_rms"]
+            k_eff = min(self.local_knn_k, b_xyz.shape[1])
+            d_qb = torch.cdist(qc.detach(), b_xyz, p=2)
+            nn_i = torch.topk(d_qb, k=k_eff, dim=-1, largest=False).indices
+            nbr_xyz = b_xyz[b_idx.unsqueeze(-1), nn_i]
+            nbr_nrm = b_nrm[b_idx.unsqueeze(-1), nn_i]
+            dx = qc.unsqueeze(2) - nbr_xyz
+            d_safe = torch.sqrt((dx**2).sum(dim=-1, keepdim=True) + 1e-6)
+            n_dot = (dx * nbr_nrm).sum(dim=-1, keepdim=True)
+            return torch.cat([dx, nbr_nrm, d_safe, n_dot], dim=-1)
+
+        if self.query_mode == "unified_knn":
+            q_len = q_rms.shape[1]
+            knn_feats = []
+            for qs in range(0, q_len, 1024):
+                qe = min(qs + 1024, q_len)
+                raw_f = _extract_knn_raw_chunk(q_rms[:, qs:qe])
+                knn_feats.append(self.local_knn_mlp(raw_f).max(dim=2).values)
+            q_tok = q_tok + self.local_knn_proj(torch.cat(knn_feats, dim=1))
+        elif self.query_mode == "two_stage_knn":
+            b_sz, q_len, d_mod = q_tok.shape
+            refined_chunks = []
+
+            def _run_local_attn() -> None:
+                for qs in range(0, q_len, 1024):
+                    qe = min(qs + 1024, q_len)
+                    qc_len = qe - qs
+                    raw_f = _extract_knn_raw_chunk(q_rms[:, qs:qe])
+                    nbr_tok = self.local_knn_mlp(raw_f).reshape(b_sz * qc_len, raw_f.shape[2], d_mod)
+                    qc_tok = q_tok[:, qs:qe].reshape(b_sz * qc_len, 1, d_mod)
+                    refined_chunks.append(self.local_cross_attn(qc_tok, nbr_tok).reshape(b_sz, qc_len, d_mod))
+
+            if query_xyz.requires_grad:
+                from torch.nn.attention import SDPBackend, sdpa_kernel
+
+                with sdpa_kernel(SDPBackend.MATH):
+                    _run_local_attn()
+            else:
+                _run_local_attn()
+            q_tok = torch.cat(refined_chunks, dim=1)
+
         if query_xyz.requires_grad:
             from torch.nn.attention import SDPBackend, sdpa_kernel
 
@@ -333,23 +395,12 @@ class HybridHullEikonalSDF(nn.Module):
             for blk in self.decoder_blocks:
                 q_tok = blk(q_tok, ctx["tokens"])
 
-        if self.use_local_knn_bypass:
-            b_xyz = ctx["b_xyz_rms"]
-            b_nrm = ctx["b_nrm_rms"]
-            k_eff = min(self.local_knn_k, b_xyz.shape[1])
+        if self.query_mode == "pe_bypass" and self.use_local_knn_bypass:
             q_len = q_rms.shape[1]
             knn_feats = []
             for qs in range(0, q_len, 1024):
                 qe = min(qs + 1024, q_len)
-                qc = q_rms[:, qs:qe]
-                d_qb = torch.cdist(qc.detach(), b_xyz, p=2)
-                nn_i = torch.topk(d_qb, k=k_eff, dim=-1, largest=False).indices
-                nbr_xyz = b_xyz[b_idx.unsqueeze(-1), nn_i]
-                nbr_nrm = b_nrm[b_idx.unsqueeze(-1), nn_i]
-                dx = qc.unsqueeze(2) - nbr_xyz
-                d_safe = torch.sqrt((dx**2).sum(dim=-1, keepdim=True) + 1e-6)
-                n_dot = (dx * nbr_nrm).sum(dim=-1, keepdim=True)
-                raw_f = torch.cat([dx, nbr_nrm, d_safe, n_dot], dim=-1)
+                raw_f = _extract_knn_raw_chunk(q_rms[:, qs:qe])
                 knn_feats.append(self.local_knn_mlp(raw_f).max(dim=2).values)
             q_tok_local = q_tok + self.local_knn_proj(torch.cat(knn_feats, dim=1))
         else:
