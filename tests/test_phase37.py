@@ -59,9 +59,12 @@ def test_ost099_torso_core_mask_and_zero_webbing() -> None:
     assert tail_frac < 0.15, f"tail_frac too high: {tail_frac}"
     assert leg_frac < 0.30, f"leg_frac too high: {leg_frac}"
 
-    # head_neck (1) and forelimb (2) partial scans must have empty torso mask
-    mask_head = compute_torso_core_mask(bone_rms, region_ids=torch.tensor([1]))
-    mask_limb = compute_torso_core_mask(bone_rms, region_ids=torch.tensor([2]))
+    # full_body (1) must be non-empty; head_neck (2) and forelimb (4) partial scans must have empty torso mask
+    from src.data.traits import REGION_TO_ID
+    mask_full = compute_torso_core_mask(bone_rms, region_ids=torch.tensor([REGION_TO_ID["full_body"]]))
+    mask_head = compute_torso_core_mask(bone_rms, region_ids=torch.tensor([REGION_TO_ID["head_neck"]]))
+    mask_limb = compute_torso_core_mask(bone_rms, region_ids=torch.tensor([REGION_TO_ID["forelimb"]]))
+    assert int(mask_full.sum()) > 100
     assert int(mask_head.sum()) == 0
     assert int(mask_limb.sum()) == 0
 

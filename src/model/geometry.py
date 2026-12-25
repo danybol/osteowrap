@@ -146,6 +146,16 @@ def compute_torso_core_mask(
     Uses 3D PCA so both horizontal quadrupeds/bipeds and upright-scanned birds are handled
     consistently, excluding distal/mid limbs, thin tails, necks, jaws, beaks, and tusks.
     """
+    from src.data.traits import REGION_TO_ID
+
+    non_torso_rids = (
+        REGION_TO_ID["head_neck"],
+        REGION_TO_ID["forelimb"],
+        REGION_TO_ID["hindlimb"],
+        REGION_TO_ID["tail"],
+    )
+    thorax_rid = REGION_TO_ID["thorax_pelvis"]
+
     b, n, _ = bone_xyz_rms.shape
     device = bone_xyz_rms.device
     masks = torch.zeros((b, n), dtype=torch.bool, device=device)
@@ -153,7 +163,7 @@ def compute_torso_core_mask(
     for i in range(b):
         if region_ids is not None:
             rid = int(region_ids[i].item())
-            if rid in (1, 2, 3):
+            if rid in non_torso_rids:
                 continue
 
         pts = bone_xyz_rms[i]
@@ -179,7 +189,7 @@ def compute_torso_core_mask(
 
         is_vertical = float(u0[2].abs().item()) >= 0.70
         is_compact = (ap_ext < 1.30 * torch.maximum(c1.max() - c1.min(), c2.max() - c2.min())) or (
-            region_ids is not None and int(region_ids[i].item()) == 4
+            region_ids is not None and int(region_ids[i].item()) == thorax_rid
         )
         if is_compact or is_vertical:
             z_pass = torch.ones(n, dtype=torch.bool, device=device)
