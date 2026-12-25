@@ -53,8 +53,7 @@ FOSSIL_SPECS = [
     {"slug": "mammuthus", "file": "smithsonian_mammuthus.glb", "clade": "mammalia", "traits": {"habitat": "terrestrial", "climate": "temperate", "diet": "herbivore", "posture": "quadruped", "size_tier": "giant"}},
 ]
 BIRD_IDS = ["000881955", "000882119", "000883695"]
-SIGMAS = (0.0, 0.35, 0.85)
-TAUBINS = (0, 4, 12)
+SWEEP_PAIRS = ((0.0, 0), (0.35, 4), (0.85, 12))
 MODES = ("full", "alpha0")
 
 
@@ -174,26 +173,25 @@ def main() -> None:
         }
         row_vis: dict[str, Any] = {"slug": spec["slug"], "b_pts": b_pts, "meshes": {}}
         for mode in MODES:
-            for sig in SIGMAS:
-                for taub in TAUBINS:
-                    cfg = f"{mode}_s{sig}_t{taub}"
-                    m = _extract_mesh(grids[mode], gmin, step, sig, taub)
-                    if m is None:
-                        continue
-                    sr = check_surface_roughness(m)
-                    m_qa = _decimate(m, 6000)
-                    ls = check_cross_section_limb_separation(b_norm, m_qa, b_pts=b_pts)
-                    aw = check_air_gap_webbing(b_norm, m_qa, b_pts=b_pts)
-                    cb = check_cavity_bridging(b_norm, m_qa, b_pts=b_pts)
-                    results.setdefault(cfg, {})[spec["slug"]] = {
-                        "laplacian_energy": sr["laplacian_energy_mean"],
-                        "limb_sep": ls["limb_separation_ratio"],
-                        "merged_frac": ls["merged_slice_frac"],
-                        "air_gap_web": aw["air_gap_webbing_rate"],
-                        "torso_fill": cb["torso_hull_fill_ratio"],
-                    }
-                    if (mode, sig, taub) in vis_key_configs:
-                        row_vis["meshes"][(mode, sig, taub)] = (m, results[cfg][spec["slug"]])
+            for sig, taub in SWEEP_PAIRS:
+                cfg = f"{mode}_s{sig}_t{taub}"
+                m = _extract_mesh(grids[mode], gmin, step, sig, taub)
+                if m is None:
+                    continue
+                sr = check_surface_roughness(m)
+                m_qa = _decimate(m, 6000)
+                ls = check_cross_section_limb_separation(b_norm, m_qa, b_pts=b_pts)
+                aw = check_air_gap_webbing(b_norm, m_qa, b_pts=b_pts)
+                cb = check_cavity_bridging(b_norm, m_qa, b_pts=b_pts)
+                results.setdefault(cfg, {})[spec["slug"]] = {
+                    "laplacian_energy": sr["laplacian_energy_mean"],
+                    "limb_sep": ls["limb_separation_ratio"],
+                    "merged_frac": ls["merged_slice_frac"],
+                    "air_gap_web": aw["air_gap_webbing_rate"],
+                    "torso_fill": cb["torso_hull_fill_ratio"],
+                }
+                if (mode, sig, taub) in vis_key_configs:
+                    row_vis["meshes"][(mode, sig, taub)] = (m, results[cfg][spec["slug"]])
         print(f"[OST-098] Finished fossil {spec['slug']}", flush=True)
         vis_fossils.append(row_vis)
         import gc
@@ -253,29 +251,27 @@ def main() -> None:
         }
         row_vis = {"slug": bid, "b_pts": b_pts, "gt": gt_mesh, "meshes": {}}
         for mode in MODES:
-            for sig in SIGMAS:
-                for taub in TAUBINS:
-                    cfg = f"{mode}_s{sig}_t{taub}"
-                    m = _extract_mesh(grids[mode], gmin, step, sig, taub)
-                    sc = compute_3d_scorecard(gt_mesh, m, b_pts, q_pts, q_sdf, b_exp, grid_axes=(gx, gy, gz), pred_grid=grids[mode], bridged_grid=g_bs)
-                    aw = check_air_gap_webbing(bone_proxy, m, b_pts=b_pts) if m is not None else {"air_gap_webbing_rate": 0.0}
-                    results.setdefault(cfg, {})[bid] = {
-                        "iou_3d": sc["iou_3d"],
-                        "vol_ratio": sc["vol_ratio"],
-                        "f1_02": sc["f1_02"],
-                        "ext_concavity_fp": sc["ext_concavity_fp"],
-                        "air_gap_web": aw["air_gap_webbing_rate"],
-                    }
-                    if (mode, sig, taub) in vis_key_configs:
-                        row_vis["meshes"][(mode, sig, taub)] = (m, results[cfg][bid])
+            for sig, taub in SWEEP_PAIRS:
+                cfg = f"{mode}_s{sig}_t{taub}"
+                m = _extract_mesh(grids[mode], gmin, step, sig, taub)
+                sc = compute_3d_scorecard(gt_mesh, m, b_pts, q_pts, q_sdf, b_exp, grid_axes=(gx, gy, gz), pred_grid=grids[mode], bridged_grid=g_bs)
+                aw = check_air_gap_webbing(bone_proxy, m, b_pts=b_pts) if m is not None else {"air_gap_webbing_rate": 0.0}
+                results.setdefault(cfg, {})[bid] = {
+                    "iou_3d": sc["iou_3d"],
+                    "vol_ratio": sc["vol_ratio"],
+                    "f1_02": sc["f1_02"],
+                    "ext_concavity_fp": sc["ext_concavity_fp"],
+                    "air_gap_web": aw["air_gap_webbing_rate"],
+                }
+                if (mode, sig, taub) in vis_key_configs:
+                    row_vis["meshes"][(mode, sig, taub)] = (m, results[cfg][bid])
         vis_birds.append(row_vis)
 
     (args.out_dir / "ost098_sweep_report.json").write_text(json.dumps(results, indent=2))
     md = ["# OST-098 Smoothing & Bridged-Mode Sweep (OST-095 Checkpoint)", "", "| Config | Tri Lap / LimbSep / TorsoFill | Trex LimbSep / AirWeb / TorsoFill | Mam LimbSep / AirWeb / TorsoFill | Birds IoU / Vol / F1@0.02 / ExtFP |", "| :--- | :---: | :---: | :---: | :---: |"]
     for mode in MODES:
-        for sig in SIGMAS:
-            for taub in TAUBINS:
-                cfg = f"{mode}_s{sig}_t{taub}"
+        for sig, taub in SWEEP_PAIRS:
+            cfg = f"{mode}_s{sig}_t{taub}"
                 r = results.get(cfg, {})
                 tri = r.get("triceratops", {})
                 trx = r.get("trex", {})
