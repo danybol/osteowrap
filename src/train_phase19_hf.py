@@ -326,7 +326,7 @@ def train_cvae_sdf(
                     bone_p_exp = bone_p_exp * keep
                 fwd_kwargs["bone_p_exposed"] = bone_p_exp
             pred_sdf, ctx = model(bone_in, q_sub, **fwd_kwargs)
-            exp_sub_w = (1.0 + 3.0 * q_exposed[:, idx].to(device)) if hybrid else None
+            exp_sub_w = (1.0 + 3.0 * exp_sub) if hybrid else None
             l_sdf = clamped_sdf_loss(
                 pred_sdf, sdf_sub, under_weight=under_w, loss_mask=loss_mask, point_weights=exp_sub_w
             )
