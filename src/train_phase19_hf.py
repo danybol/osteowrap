@@ -193,6 +193,7 @@ def train_cvae_sdf(
     min_thickness: float = 0.002,
     gate_thickness_by_alpha: bool = True,
     under_weight: float = 1.0,
+    torso_only_bridged: bool = False,
 ):
     model = (
         HybridHullEikonalSDF(
@@ -200,6 +201,7 @@ def train_cvae_sdf(
             bridged_grid_res=bridged_grid_res,
             min_thickness=min_thickness,
             gate_thickness_by_alpha=gate_thickness_by_alpha,
+            torso_only_bridged=torso_only_bridged,
         ).to(device)
         if hybrid
         else CVAEEikonalSDF(num_freqs=num_freqs).to(device)
@@ -207,7 +209,8 @@ def train_cvae_sdf(
     arch_label = "hybrid_sdf" if hybrid else "cvae_sdf"
     print(
         f"Arch={arch_label} | Params={model.count_parameters():,} | num_freqs={num_freqs} "
-        f"| bridged_res={bridged_grid_res} | min_t={min_thickness} | gate_t={gate_thickness_by_alpha} | under_w={under_weight}"
+        f"| bridged_res={bridged_grid_res} | min_t={min_thickness} | gate_t={gate_thickness_by_alpha} "
+        f"| under_w={under_weight} | torso_only={torso_only_bridged}"
     )
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
@@ -737,6 +740,7 @@ def main() -> None:
     parser.add_argument("--min-thickness", type=float, default=0.002, help="Minimum non-exposed thickness in RMS units")
     parser.add_argument("--under-weight", type=float, default=1.0, help="Asymmetric penalty for under-predicting interior SDF")
     parser.add_argument("--no-gate-thickness", action="store_true", help="Disable OST-095 alpha-gated thickness + signed bridged residual")
+    parser.add_argument("--torso-only-bridged", action="store_true", help="Enable OST-099 torso-only part-aware cavity proxy")
     parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
     args = parser.parse_args()
@@ -790,12 +794,14 @@ def main() -> None:
         model_kwargs["bridged_grid_res"] = args.bridged_grid_res
         model_kwargs["min_thickness"] = args.min_thickness
         model_kwargs["gate_thickness_by_alpha"] = gate_t
+        model_kwargs["torso_only_bridged"] = args.torso_only_bridged
         model, best_val = train_cvae_sdf(
             train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
             hybrid=True, num_freqs=args.num_freqs, bridged_grid_res=args.bridged_grid_res,
             smooth_w=args.smooth_w, alpha_smooth_w=args.alpha_smooth_w, void_w=args.void_w,
             exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
             min_thickness=args.min_thickness, gate_thickness_by_alpha=gate_t, under_weight=args.under_weight,
+            torso_only_bridged=args.torso_only_bridged,
         )
         prefix = "osteowrap-hybrid-sdf"
     elif args.arch == "shell_sdf":

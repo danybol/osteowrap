@@ -38,6 +38,7 @@ class HybridHullEikonalSDF(nn.Module):
         max_thickness: float = 0.65,
         bridged_grid_res: int = 80,
         gate_thickness_by_alpha: bool = False,
+        torso_only_bridged: bool = False,
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
@@ -47,6 +48,7 @@ class HybridHullEikonalSDF(nn.Module):
         self.max_thickness = max_thickness
         self.bridged_grid_res = bridged_grid_res
         self.gate_thickness_by_alpha = gate_thickness_by_alpha
+        self.torso_only_bridged = torso_only_bridged
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(d_model=d_model, num_anchors=num_tokens)
         self.clade_embed = nn.Embedding(num_clades, d_model)
@@ -238,7 +240,12 @@ class HybridHullEikonalSDF(nn.Module):
         z_tok = self.z_proj(z).unsqueeze(1)
         tokens = self.encoder(torch.cat([z_tok, c_tok.unsqueeze(1), r_tok, sc_tok, pres_tok, phys_tok, t_toks, b_tok], dim=1))
         bridged_vol = precompute_bridged_volume_rms(
-            b_xyz_rms, grid_res=self.bridged_grid_res, close_radius=0.33, flood_fill=True
+            b_xyz_rms,
+            grid_res=self.bridged_grid_res,
+            close_radius=0.33,
+            flood_fill=True,
+            torso_only=self.torso_only_bridged,
+            region_ids=body_region_ids,
         )
         return {
             "centroid": centroid,
@@ -305,6 +312,15 @@ class HybridHullEikonalSDF(nn.Module):
             alpha = alpha * (1.0 - p_exp_mod)
             if external_p_exposed is not None:
                 thickness = thickness * (1.0 - 0.85 * p_exp_mod)
+
+        if self.torso_only_bridged:
+            from src.model.geometry import compute_torso_obb_weight
+
+            bvol = ctx.get("bridged_vol")
+            t_obbs = bvol.get("torso_obbs") if bvol is not None else None
+            if t_obbs is not None:
+                w_list = [compute_torso_obb_weight(q_rms[bi], t_obbs[bi]).to(alpha.dtype) for bi in range(q_rms.shape[0])]
+                alpha = alpha * torch.stack(w_list, dim=0)
 
         if protrusion_mask is not None:
             # protrusion_mask: (B, N_bone) bool -> project to nearest bone point per query
