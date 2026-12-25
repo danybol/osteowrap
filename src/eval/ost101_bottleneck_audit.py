@@ -32,6 +32,7 @@ import trimesh
 
 from src.eval.eval_png_suite import sample_bone_points
 from src.eval.val_diagnostic import _classify_anatomical_regions
+from src.model.cvae_sdf import sample_stratified_bone_anchors
 from src.model.geometry import compute_rms_params, normalize_by_rms
 from src.model.hybrid_sdf import HybridHullEikonalSDF
 
@@ -46,6 +47,7 @@ EXTANT_IDS = ["000882119", "000883695", "000529382"]
 def _audit_specimen(
     name: str,
     b_pts: np.ndarray,
+    b_nrms: np.ndarray | None,
     q_pts: np.ndarray | None,
     q_sdf: np.ndarray | None,
     num_tokens: int,
@@ -53,14 +55,25 @@ def _audit_specimen(
     bridged_res: int = 96,
     mc_res: int = 160,
     sigma: float = 0.85,
+    anchor_sampling: str = "uniform",
 ) -> dict[str, Any]:
     b_t = torch.from_numpy(b_pts.astype(np.float32)).unsqueeze(0)
     cent, rms = compute_rms_params(b_t)
     rms_val = float(rms.item())
-    b_rms = normalize_by_rms(b_t, cent, rms).squeeze(0).numpy()
+    b_rms_t = normalize_by_rms(b_t, cent, rms)
+    b_rms = b_rms_t.squeeze(0).numpy()
 
     m = min(num_tokens, len(b_pts))
-    idx = np.linspace(0, len(b_pts) - 1, m, dtype=int)
+    if anchor_sampling == "stratified":
+        if b_nrms is None:
+            n_t = torch.zeros_like(b_rms_t)
+            n_t[..., 2] = 1.0
+        else:
+            n_t = torch.from_numpy(b_nrms.astype(np.float32)).unsqueeze(0)
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        idx = sample_stratified_bone_anchors(b_rms_t.to(dev), n_t.to(dev), m).squeeze(0).cpu().numpy()
+    else:
+        idx = np.linspace(0, len(b_pts) - 1, m, dtype=int)
     tok_pts = b_pts[idx]
     tok_rms = b_rms[idx]
 
@@ -135,6 +148,45 @@ def _audit_specimen(
     }
 
 
+def _bench_vram_latency(num_tokens_list: list[int], num_freqs: int = 6) -> list[dict[str, Any]]:
+    import time
+
+    if not torch.cuda.is_available():
+        return []
+    dev = torch.device("cuda")
+    results = []
+    for nt in num_tokens_list:
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(dev)
+        model = HybridHullEikonalSDF(
+            num_tokens=nt,
+            num_freqs=num_freqs,
+            anchor_sampling="stratified",
+            torso_only_bridged=True,
+            gate_thickness_by_alpha=True,
+        ).to(dev)
+        bone = torch.randn(4, 8192, 6, device=dev)
+        bone[..., 3:] = torch.nn.functional.normalize(bone[..., 3:], dim=-1)
+        q = torch.randn(4, 4096, 3, device=dev, requires_grad=True)
+        # Warmup + timed step
+        for step in range(3):
+            if step == 1:
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+            with torch.amp.autocast("cuda", dtype=torch.float16):
+                ctx = model.encode_context(bone, sample_z=False)
+                sdf = model.decode_queries(ctx, q)
+                loss = sdf.pow(2).mean()
+            loss.backward()
+            model.zero_grad(set_to_none=True)
+        torch.cuda.synchronize()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0 / 2.0
+        peak_gb = torch.cuda.max_memory_allocated(dev) / (1024**3)
+        results.append({"num_tokens": nt, "step_ms_b4": round(elapsed_ms, 1), "peak_vram_gb": round(peak_gb, 2)})
+        del model, bone, q, ctx, sdf, loss
+    return results
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="OST-101 End-to-End Resolution & Token Bottleneck Audit")
     ap.add_argument("--ckpt-name", default="osteowrap-hybrid-sdf-final-p36.pt")
@@ -142,14 +194,19 @@ def main() -> None:
     ap.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     ap.add_argument("--out-dir", type=Path, default=Path("outputs/ost101_bottleneck_audit"))
     ap.add_argument("--hf-subpath", default="eval_outputs/ost101_bottleneck_audit")
+    ap.add_argument("--num-tokens", type=int, default=None)
+    ap.add_argument("--num-freqs", type=int, default=None)
+    ap.add_argument("--sigma", type=float, default=0.85)
+    ap.add_argument("--anchor-sampling", choices=["uniform", "stratified"], default="uniform")
+    ap.add_argument("--bench-vram", action="store_true")
     args = ap.parse_args()
 
     token = os.environ.get("HF_TOKEN")
     ckpt = Path(hf_hub_download(args.hf_repo, args.ckpt_name, token=token))
     st = torch.load(ckpt, map_location="cpu")
     mk = st.get("model_kwargs", {})
-    num_tokens = int(mk.get("num_tokens", 512))
-    num_freqs = int(mk.get("num_freqs", 3))
+    num_tokens = args.num_tokens if args.num_tokens is not None else int(mk.get("num_tokens", 512))
+    num_freqs = args.num_freqs if args.num_freqs is not None else int(mk.get("num_freqs", 3))
     bridged_res = int(mk.get("bridged_grid_res", 96))
 
     ds_dir = Path(snapshot_download(args.hf_dataset, repo_type="dataset", allow_patterns=["fossils/*", "val/*.npz"], token=token))
@@ -165,8 +222,13 @@ def main() -> None:
         rad = float(np.linalg.norm(raw.vertices - cent, axis=1).max())
         b_norm = raw.copy()
         b_norm.vertices = (raw.vertices - cent) / rad
-        b_pts, _ = sample_bone_points(b_norm, 8192, mode="curvature")
-        audits.append(_audit_specimen(slug, b_pts, None, None, num_tokens, num_freqs, bridged_res=bridged_res))
+        b_pts, b_nrms = sample_bone_points(b_norm, 8192, mode="curvature")
+        audits.append(
+            _audit_specimen(
+                slug, b_pts, b_nrms, None, None, num_tokens, num_freqs,
+                bridged_res=bridged_res, sigma=args.sigma, anchor_sampling=args.anchor_sampling,
+            )
+        )
 
     for eid in EXTANT_IDS:
         p = ds_dir / "val" / f"{eid}.npz"
@@ -174,16 +236,26 @@ def main() -> None:
             continue
         with np.load(p) as d:
             b_pts = d["bone_points"].astype(np.float32)
+            b_nrms = d["bone_normals"].astype(np.float32) if "bone_normals" in d else None
             q_pts = d["query_points"].astype(np.float32)
             q_sdf = d["query_sdf"].astype(np.float32)
-        audits.append(_audit_specimen(eid, b_pts, q_pts, q_sdf, num_tokens, num_freqs, bridged_res=bridged_res))
+        audits.append(
+            _audit_specimen(
+                eid, b_pts, b_nrms, q_pts, q_sdf, num_tokens, num_freqs,
+                bridged_res=bridged_res, sigma=args.sigma, anchor_sampling=args.anchor_sampling,
+            )
+        )
 
-    clean_json = {a["name"]: {k: v for k, v in a.items() if not k.startswith("_")} for a in audits}
+    vram_bench = _bench_vram_latency([1024, 2048], num_freqs=num_freqs) if args.bench_vram else []
+
+    clean_json: dict[str, Any] = {a["name"]: {k: v for k, v in a.items() if not k.startswith("_")} for a in audits}
+    if vram_bench:
+        clean_json["_vram_bench"] = vram_bench
     (args.out_dir / "ost101_bottleneck_report.json").write_text(json.dumps(clean_json, indent=2))
 
     md = [
-        "# OST-101: End-to-End Resolution & Token Bottleneck Audit",
-        f"Model config: `num_tokens={num_tokens}`, `num_freqs={num_freqs}`, `bridged_grid_res={bridged_res}`, `mc_res=160`, `sigma=0.85`",
+        "# OST-101 / OST-102: End-to-End Resolution & Token Bottleneck Audit",
+        f"Model config: `num_tokens={num_tokens}`, `anchor_sampling={args.anchor_sampling}`, `num_freqs={num_freqs}`, `bridged_grid_res={bridged_res}`, `mc_res=160`, `sigma={args.sigma}`",
         "",
         "| Specimen | RMS | Tok Spacing (norm) | PE half-wave (norm) | Bridged Pitch (norm) | MC Pitch (norm) | Gauss FWHM (norm) | Skull / Limbs / Tail Tokens |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -198,6 +270,11 @@ def main() -> None:
             f"{a['pe_half_wave_norm']:.4f} | {a['bridged_pitch_norm']:.4f} | "
             f"{a['mc_pitch_norm']:.4f} | {a['gauss_fwhm_norm']:.4f} | {sk} / {lb} / {tl} |"
         )
+    if vram_bench:
+        md.append("")
+        md.append("## A10G VRAM & Latency Benchmark (B=4, N=8192, Q=4096, fp16)")
+        for vb in vram_bench:
+            md.append(f"- `num_tokens={vb['num_tokens']}`: `{vb['step_ms_b4']} ms/step`, `{vb['peak_vram_gb']} GB` peak VRAM")
     md_txt = "\n".join(md) + "\n"
     (args.out_dir / "ost101_bottleneck_report.md").write_text(md_txt)
     print("\n" + md_txt)
@@ -209,7 +286,7 @@ def main() -> None:
             bp = a["_b_pts"]
             tp = a["_tok_pts"]
             ax.scatter(bp[::4, 0], bp[::4, 1], bp[::4, 2], c="#64748b", s=1.0, alpha=0.35, label="Bone pts")
-            ax.scatter(tp[:, 0], tp[:, 1], tp[:, 2], c="#f59e0b", s=8.0, alpha=0.9, label="512 Tokens")
+            ax.scatter(tp[:, 0], tp[:, 1], tp[:, 2], c="#f59e0b", s=8.0, alpha=0.9, label=f"{num_tokens} Tokens")
             c = 0.5 * (bp.min(axis=0) + bp.max(axis=0))
             sp = max(float((bp.max(axis=0) - bp.min(axis=0)).max()) * 0.44, 0.15)
             ax.set_xlim(c[0] - sp, c[0] + sp)
@@ -226,7 +303,7 @@ def main() -> None:
                 fontsize=8.5,
                 pad=2,
             )
-        fig.suptitle("OST-101: Bone Token Allocation & Resolution Scale Audit", color="#f8fafc", fontsize=13, fontweight="bold", y=0.99)
+        fig.suptitle(f"OST-102: {num_tokens} {args.anchor_sampling} Bone Tokens & Resolution Audit", color="#f8fafc", fontsize=13, fontweight="bold", y=0.99)
         plt.subplots_adjust(left=0.01, right=0.99, top=0.92, bottom=0.02, wspace=0.03, hspace=0.14)
         plt.savefig(args.out_dir / "ost101_token_density_overlays.png", dpi=140, facecolor="#0f172a")
         plt.close(fig)

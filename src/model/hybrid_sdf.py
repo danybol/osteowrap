@@ -39,6 +39,7 @@ class HybridHullEikonalSDF(nn.Module):
         bridged_grid_res: int = 80,
         gate_thickness_by_alpha: bool = False,
         torso_only_bridged: bool = False,
+        anchor_sampling: str = "uniform",
     ) -> None:
         super().__init__()
         self.num_tokens = num_tokens
@@ -49,8 +50,11 @@ class HybridHullEikonalSDF(nn.Module):
         self.bridged_grid_res = bridged_grid_res
         self.gate_thickness_by_alpha = gate_thickness_by_alpha
         self.torso_only_bridged = torso_only_bridged
+        self.anchor_sampling = anchor_sampling
 
-        self.bone_encoder = MultiScaleLocalBoneEncoder(d_model=d_model, num_anchors=num_tokens)
+        self.bone_encoder = MultiScaleLocalBoneEncoder(
+            d_model=d_model, num_anchors=num_tokens, anchor_sampling=anchor_sampling
+        )
         self.clade_embed = nn.Embedding(num_clades, d_model)
         self.region_embed = nn.Embedding(num_regions, d_model)
         self.scale_prior_proj = nn.Linear(1, d_model)

@@ -10,14 +10,86 @@ from src.model.geometry import build_orthonormal_frames, compute_rms_params, nor
 from src.model.transformer import CrossAttentionBlock
 
 
+@torch.no_grad()
+def sample_stratified_bone_anchors(
+    xyz: torch.Tensor,
+    normals: torch.Tensor,
+    num_anchors: int,
+    k_curv: int = 16,
+) -> torch.Tensor:
+    """OST-102: 50/50 FPS + curvature/thin-structure-weighted anchor sampling (B, M) indices."""
+    b, n, _ = xyz.shape
+    device = xyz.device
+    m = min(num_anchors, n)
+    if m >= n:
+        return torch.arange(n, device=device, dtype=torch.long).unsqueeze(0).expand(b, n)
+
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        pts = xyz.float()
+        nrms = F.normalize(normals.float(), dim=-1)
+        b_range = torch.arange(b, device=device)
+
+        # Chunked kNN for local normal-variation curvature (handles N=8192..16384+ safely)
+        k_eff = min(k_curv, n)
+        curv = torch.zeros((b, n), device=device, dtype=torch.float32)
+        chunk = 2048
+        for s in range(0, n, chunk):
+            e = min(s + chunk, n)
+            d_chunk = torch.cdist(pts[:, s:e], pts, p=2)
+            knn_idx = torch.topk(d_chunk, k=k_eff, dim=-1, largest=False).indices  # (B, C, k)
+            nbr_nrm = nrms[b_range[:, None, None], knn_idx]  # (B, C, k, 3)
+            dots = torch.abs((nrms[:, s:e].unsqueeze(2) * nbr_nrm).sum(dim=-1))
+            curv[:, s:e] = 1.0 - dots.mean(dim=-1)
+
+        r_norm = torch.linalg.norm(pts - pts.mean(dim=1, keepdim=True), dim=-1)
+        r_norm = r_norm / r_norm.max(dim=1, keepdim=True).values.clamp(min=1e-4)
+        salience = curv * (1.0 + 0.5 * r_norm)
+        salience = salience / salience.max(dim=1, keepdim=True).values.clamp(min=1e-4)
+        w = 0.25 + salience  # (B, N)
+
+        m_fps = m // 2
+        m_curv = m - m_fps
+        selected = torch.empty((b, m), device=device, dtype=torch.long)
+
+        # Half 1: deterministic Farthest Point Sampling (uniform spatial coverage)
+        cur_idx = torch.argmax(r_norm, dim=1)
+        selected[:, 0] = cur_idx
+        min_d2 = ((pts - pts[b_range, cur_idx].unsqueeze(1)) ** 2).sum(dim=-1)
+        for t in range(1, m_fps):
+            cur_idx = torch.argmax(min_d2, dim=1)
+            selected[:, t] = cur_idx
+            d2 = ((pts - pts[b_range, cur_idx].unsqueeze(1)) ** 2).sum(dim=-1)
+            min_d2 = torch.minimum(min_d2, d2)
+
+        # Half 2: curvature/thin-structure-weighted sampling with soft local spacing suppression
+        # Clamping distance at 0.04 RMS prevents 3D-volume spacing from starving thin distal tips.
+        score_base = 0.02 + salience
+        for t in range(m_fps, m):
+            spacing_w = torch.clamp(torch.sqrt(min_d2.clamp(min=0.0)) / 0.04, max=1.0)
+            cur_idx = torch.argmax(score_base * spacing_w, dim=1)
+            selected[:, t] = cur_idx
+            d2 = ((pts - pts[b_range, cur_idx].unsqueeze(1)) ** 2).sum(dim=-1)
+            min_d2 = torch.minimum(min_d2, d2)
+
+    return selected
+
+
 class MultiScaleLocalBoneEncoder(nn.Module):
     """Encodes bone points using local orthonormal frames at fine (k=8) and coarse (k=32) scales."""
 
-    def __init__(self, d_model: int = 256, num_anchors: int = 512, k_fine: int = 8, k_coarse: int = 32) -> None:
+    def __init__(
+        self,
+        d_model: int = 256,
+        num_anchors: int = 512,
+        k_fine: int = 8,
+        k_coarse: int = 32,
+        anchor_sampling: str = "uniform",
+    ) -> None:
         super().__init__()
         self.num_anchors = num_anchors
         self.k_fine = k_fine
         self.k_coarse = k_coarse
+        self.anchor_sampling = anchor_sampling
 
         # Per-neighbor feature: local_offset (3) + normal_dot_frame (3) + dist (1) = 7
         self.fine_mlp = nn.Sequential(
@@ -69,9 +141,15 @@ class MultiScaleLocalBoneEncoder(nn.Module):
 
         m = min(self.num_anchors, n)
         if m < n:
-            idx = torch.linspace(0, n - 1, steps=m, device=xyz.device).long()
-            anchor_xyz = xyz[:, idx, :]
-            anchor_nrm = normals[:, idx, :]
+            if self.anchor_sampling == "stratified":
+                idx = sample_stratified_bone_anchors(xyz, normals, m)
+                b_range = torch.arange(b, device=xyz.device)[:, None]
+                anchor_xyz = xyz[b_range, idx]
+                anchor_nrm = normals[b_range, idx]
+            else:
+                idx = torch.linspace(0, n - 1, steps=m, device=xyz.device).long()
+                anchor_xyz = xyz[:, idx, :]
+                anchor_nrm = normals[:, idx, :]
         else:
             anchor_xyz = xyz
             anchor_nrm = normals
