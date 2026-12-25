@@ -272,17 +272,17 @@ def main() -> None:
     for mode in MODES:
         for sig, taub in SWEEP_PAIRS:
             cfg = f"{mode}_s{sig}_t{taub}"
-                r = results.get(cfg, {})
-                tri = r.get("triceratops", {})
-                trx = r.get("trex", {})
-                mam = r.get("mammuthus", {})
-                bs = [r[b] for b in BIRD_IDS if b in r]
-                b_str = f"{np.mean([x['iou_3d'] for x in bs]):.3f} / {np.mean([x['vol_ratio'] for x in bs]):.2f}x / {np.mean([x['f1_02'] for x in bs]):.3f} / {np.mean([x['ext_concavity_fp'] for x in bs]):.3f}" if bs else "-"
-                md.append(
-                    f"| `{cfg}` | {tri.get('laplacian_energy', '-')}/{tri.get('limb_sep', '-')}/{tri.get('torso_fill', '-')} | "
-                    f"{trx.get('limb_sep', '-')}/{trx.get('air_gap_web', '-')}/{trx.get('torso_fill', '-')} | "
-                    f"{mam.get('limb_sep', '-')}/{mam.get('air_gap_web', '-')}/{mam.get('torso_fill', '-')} | {b_str} |"
-                )
+            r = results.get(cfg, {})
+            tri = r.get("triceratops", {})
+            trx = r.get("trex", {})
+            mam = r.get("mammuthus", {})
+            bs = [r[b] for b in BIRD_IDS if b in r]
+            b_str = f"{np.mean([x['iou_3d'] for x in bs]):.3f} / {np.mean([x['vol_ratio'] for x in bs]):.2f}x / {np.mean([x['f1_02'] for x in bs]):.3f} / {np.mean([x['ext_concavity_fp'] for x in bs]):.3f}" if bs else "-"
+            md.append(
+                f"| `{cfg}` | {tri.get('laplacian_energy', '-')}/{tri.get('limb_sep', '-')}/{tri.get('torso_fill', '-')} | "
+                f"{trx.get('limb_sep', '-')}/{trx.get('air_gap_web', '-')}/{trx.get('torso_fill', '-')} | "
+                f"{mam.get('limb_sep', '-')}/{mam.get('air_gap_web', '-')}/{mam.get('torso_fill', '-')} | {b_str} |"
+            )
     md_txt = "\n".join(md) + "\n"
     (args.out_dir / "ost098_sweep_report.md").write_text(md_txt)
     print("\n" + md_txt)
