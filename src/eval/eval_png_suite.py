@@ -184,12 +184,22 @@ def compute_mesh_metrics(bone: trimesh.Trimesh, skin: trimesh.Trimesh) -> dict[s
     }
 
 
+def compute_anterior_cutoff(b_pts: np.ndarray, q: float = 0.35) -> tuple[int, float]:
+    """Return (longest_horizontal_axis, quantile_cutoff) isolating the anterior cranial/tusk region."""
+    ext = b_pts.max(axis=0) - b_pts.min(axis=0)
+    h_ax = 0 if ext[0] >= ext[1] else 1
+    x_cut = float(np.quantile(b_pts[:, h_ax], q))
+    return h_ax, x_cut
+
+
 def _prepare_exposure_ctx(
     bone_pts: torch.Tensor,
     bone_nrm: torch.Tensor,
     clade_id: torch.Tensor,
     region_id: torch.Tensor,
     exposure_model: StandaloneBoneExposureNet | None = None,
+    anterior_exposure_guard: bool = False,
+    anterior_quantile: float = 0.35,
 ) -> dict[str, Any]:
     cent = bone_pts.mean(dim=1, keepdim=True)
     rms = torch.sqrt(((bone_pts - cent) ** 2).sum(dim=-1).mean(dim=1, keepdim=True)).unsqueeze(-1).clamp(min=1e-4)
@@ -200,6 +210,13 @@ def _prepare_exposure_ctx(
         if exposure_model is not None
         else None
     )
+    h_ax: int | None = None
+    x_cut: float | None = None
+    if anterior_exposure_guard:
+        h_ax, x_cut = compute_anterior_cutoff(bone_pts.squeeze(0).detach().cpu().numpy(), q=anterior_quantile)
+        if bone_logits is not None:
+            ant_b = bone_pts[..., h_ax] <= x_cut
+            bone_logits = torch.where(ant_b, bone_logits, torch.full_like(bone_logits, -12.0))
     return {
         "bone_pts": bone_pts,
         "bone_nrm": bone_nrm,
@@ -210,6 +227,8 @@ def _prepare_exposure_ctx(
         "b_rms": b_rms,
         "bvol": bvol,
         "bone_logits": bone_logits,
+        "h_ax": h_ax,
+        "x_cut": x_cut,
     }
 
 
@@ -227,7 +246,7 @@ def _predict_external_exposure(
         flood_fill=True,
         precomputed=exp_ctx["bvol"],
     )
-    return exposure_model.predict_probs(
+    probs = exposure_model.predict_probs(
         exp_ctx["bone_pts"],
         exp_ctx["bone_nrm"],
         query_pts,
@@ -237,6 +256,10 @@ def _predict_external_exposure(
         bridged_vol=exp_ctx["bvol"],
         bone_logits=exp_ctx.get("bone_logits"),
     )
+    if exp_ctx.get("h_ax") is not None and exp_ctx.get("x_cut") is not None:
+        ant_mask = query_pts[..., int(exp_ctx["h_ax"])] <= float(exp_ctx["x_cut"])
+        probs = probs * ant_mask.to(probs.dtype)
+    return probs
 
 
 def _local_mc(
@@ -354,7 +377,14 @@ def run_ost046_exposure_check(
         with torch.no_grad():
             use_ext_here = (exposure_model is not None) and (not use_sem_here)
             exp_ctx = (
-                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
+                _prepare_exposure_ctx(
+                    b_pts_t,
+                    b_nrm_t,
+                    clade_id,
+                    reg_id,
+                    exposure_model=exposure_model,
+                    anterior_exposure_guard=(hard_exclude_tau is not None),
+                )
                 if use_ext_here
                 else None
             )
@@ -685,7 +715,14 @@ def run_full_eval_suite(
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
             use_ext_here = (exposure_model is not None) and (not use_sem_here)
             exp_ctx = (
-                _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
+                _prepare_exposure_ctx(
+                    b_pts_t,
+                    b_nrm_t,
+                    clade_id,
+                    reg_id,
+                    exposure_model=exposure_model,
+                    anterior_exposure_guard=(hard_exclude_tau is not None),
+                )
                 if use_ext_here
                 else None
             )
@@ -795,6 +832,7 @@ def run_full_eval_suite(
             tight_before_vol=tb_vol if spec["slug"] in ("trex", "mammuthus") else None,
             tight_after_vol=ta_vol if spec["slug"] in ("trex", "mammuthus") else None,
             slug=spec["slug"],
+            exposure_thresh=hard_exclude_tau if hard_exclude_tau is not None else 0.50,
         )
         metrics_report[spec["slug"]] = compute_mesh_metrics(b_norm, skin)
         print(f"[{spec['slug']}] QA={qa_report[spec['slug']]['overall_status']} | faces={len(skin.faces)} | wt={skin.is_watertight}")

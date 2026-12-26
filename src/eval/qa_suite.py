@@ -755,9 +755,10 @@ def check_endoskeleton_containment(
             exp_in = trimesh.proximity.signed_distance(skin, exp_pts) >= 0.0
         prot_rate = float(1.0 - np.mean(exp_in))
 
+    too_many_exposed = n_exp > int(0.25 * len(b_pts))
     status = _gate(
         endo_rate,
-        pass_ok=(endo_rate >= 0.97 and (n_exp == 0 or prot_rate >= 0.50)),
+        pass_ok=(endo_rate >= 0.97 and (n_exp == 0 or prot_rate >= 0.50) and not too_many_exposed),
         warn_ok=(endo_rate >= 0.90),
     )
     return {
@@ -787,6 +788,7 @@ def run_qa_for_specimen(
     tight_before_vol: float | None = None,
     tight_after_vol: float | None = None,
     slug: str = "",
+    exposure_thresh: float = 0.50,
 ) -> dict[str, Any]:
     """Run all OST-052 + OST-055 + OST-063 + OST-086 + OST-096 QA checks and compute an overall PASS/WARN/FAIL verdict."""
     c1 = check_connected_components(skin)
@@ -826,7 +828,9 @@ def run_qa_for_specimen(
         )
 
     if b_pts is not None and p_exposed is not None:
-        checks["endoskeleton_containment"] = check_endoskeleton_containment(skin, b_pts, p_exposed=p_exposed)
+        checks["endoskeleton_containment"] = check_endoskeleton_containment(
+            skin, b_pts, p_exposed=p_exposed, thresh=exposure_thresh
+        )
         roi_m, ctrl_m = select_fossil_exposure_roi(b_pts, slug=slug)
         checks["roi_exposure"] = compute_roi_exposure_metrics(
             b_pts,
