@@ -1,0 +1,146 @@
+{
+  "version": "phase50_v1",
+  "count_species": 5,
+  "count_npz": 60,
+  "species": [
+    {
+      "id": "syn_feline_westerly",
+      "species": "Panthera / Felis (Large Felid)",
+      "common_name": "Feline Ecorche",
+      "clade": "mammalia",
+      "skel_uid": "a5d0bb8f55dc4f49b103cd20d65e0b17",
+      "skin_uid": "4c08824eb4914ff4b6e71b4dc2ba080e",
+      "skel_nodes": null,
+      "skin_nodes": null,
+      "license": "CC-BY-4.0",
+      "author": "westerly (Objaverse)",
+      "alignment_mode": "native",
+      "anatomical_notes": "Native paired feline skeleton + full-body ecorche by same author in identical coordinate frame.",
+      "traits": {
+        "habitat": "terrestrial",
+        "climate": "temperate",
+        "diet": "carnivore",
+        "posture": "quadruped",
+        "size_tier": "large"
+      },
+      "bone_in_skin_frac": 1.0,
+      "skin_watertight": true,
+      "bone_faces": 691152,
+      "skin_faces": 16460,
+      "variants_generated": 12,
+      "qc_png": "qc/synthetic_phase50/syn_feline_westerly_qc.png"
+    },
+    {
+      "id": "syn_fox_npbehunin",
+      "species": "Vulpes vulpes",
+      "common_name": "Red Fox Anatomy",
+      "clade": "mammalia",
+      "skel_uid": "bc5e3b0399784323a161005c74109578",
+      "skin_uid": "bc5e3b0399784323a161005c74109578",
+      "skel_nodes": [
+        "defaultMaterial_2"
+      ],
+      "skin_nodes": [
+        "defaultMaterial_4"
+      ],
+      "license": "CC-BY-4.0",
+      "author": "npbehunin (Objaverse)",
+      "alignment_mode": "centroid_native",
+      "anatomical_notes": "Multi-layer fox anatomy GLB (skin, muscle, skeleton stacked along Z in identical pose); centroid-aligned.",
+      "traits": {
+        "habitat": "terrestrial",
+        "climate": "temperate",
+        "diet": "carnivore",
+        "posture": "quadruped",
+        "size_tier": "medium"
+      },
+      "bone_in_skin_frac": 1.0,
+      "skin_watertight": true,
+      "bone_faces": 59824,
+      "skin_faces": 29636,
+      "variants_generated": 12,
+      "qc_png": "qc/synthetic_phase50/syn_fox_npbehunin_qc.png"
+    },
+    {
+      "id": "syn_horse_diegoluga",
+      "species": "Equus caballus",
+      "common_name": "Horse",
+      "clade": "mammalia",
+      "skel_uid": "eaca504567604e879b8ab2cf2763025e",
+      "skin_uid": "2287485aa2e54f87854b0472444c5930",
+      "skel_nodes": null,
+      "skin_nodes": null,
+      "license": "CC-BY-4.0",
+      "author": "diegoluga / halimi13744 (Objaverse)",
+      "alignment_mode": "pca_icp_wrap",
+      "anatomical_notes": "Standing horse skeleton paired with standing horse body mesh via PCA + ICP + envelope wrap.",
+      "traits": {
+        "habitat": "terrestrial",
+        "climate": "temperate",
+        "diet": "herbivore",
+        "posture": "quadruped",
+        "size_tier": "large"
+      },
+      "bone_in_skin_frac": 1.0,
+      "skin_watertight": true,
+      "bone_faces": 135451,
+      "skin_faces": 31038,
+      "variants_generated": 12,
+      "qc_png": "qc/synthetic_phase50/syn_horse_diegoluga_qc.png"
+    },
+    {
+      "id": "syn_deer_thost",
+      "species": "Rangifer / Cervus",
+      "common_name": "Deer / Reindeer",
+      "clade": "mammalia",
+      "skel_uid": "1c84a21515024c7f854aaac513a0b42b",
+      "skin_uid": "560d07073fc14b2c8930392737c82d39",
+      "skel_nodes": null,
+      "skin_nodes": null,
+      "license": "CC-BY-NC-4.0",
+      "author": "Thost / Objaverse",
+      "alignment_mode": "pca_icp_wrap",
+      "anatomical_notes": "Standing deer skeleton paired with standing reindeer body mesh.",
+      "traits": {
+        "habitat": "terrestrial",
+        "climate": "temperate",
+        "diet": "herbivore",
+        "posture": "quadruped",
+        "size_tier": "large"
+      },
+      "bone_in_skin_frac": 1.0,
+      "skin_watertight": true,
+      "bone_faces": 8688,
+      "skin_faces": 35168,
+      "variants_generated": 12,
+      "qc_png": "qc/synthetic_phase50/syn_deer_thost_qc.png"
+    },
+    {
+      "id": "syn_dog_grecov",
+      "species": "Canis lupus familiaris",
+      "common_name": "Domestic Dog",
+      "clade": "mammalia",
+      "skel_uid": "84020a503651456e93efecdded3183e8",
+      "skin_uid": "85229c525ded401ca3a1456e1f238758",
+      "skel_nodes": null,
+      "skin_nodes": null,
+      "license": "CC-BY-4.0",
+      "author": "Henrique.Grecov / Objaverse",
+      "alignment_mode": "pca_icp_wrap",
+      "anatomical_notes": "Standing dog skeleton paired with standing dog body mesh.",
+      "traits": {
+        "habitat": "terrestrial",
+        "climate": "temperate",
+        "diet": "carnivore",
+        "posture": "quadruped",
+        "size_tier": "medium"
+      },
+      "bone_in_skin_frac": 1.0,
+      "skin_watertight": true,
+      "bone_faces": 5826,
+      "skin_faces": 31648,
+      "variants_generated": 12,
+      "qc_png": "qc/synthetic_phase50/syn_dog_grecov_qc.png"
+    }
+  ]
+}
