@@ -249,6 +249,7 @@ def _local_mc(
     use_exposure_floor: bool = True,
     exposure_model: StandaloneBoneExposureNet | None = None,
     exp_ctx: dict[str, Any] | None = None,
+    hard_exclude_tau: float | None = None,
 ) -> trimesh.Trimesh | None:
     gx = np.linspace(center[0] - half_span, center[0] + half_span, grid_res, dtype=np.float32)
     gy = np.linspace(center[1] - half_span, center[1] + half_span, grid_res, dtype=np.float32)
@@ -266,7 +267,11 @@ def _local_mc(
             )
             p = (
                 model.decode_queries(
-                    ctx, chunk, use_exposure_floor=use_exposure_floor, external_p_exposed=ext_p
+                    ctx,
+                    chunk,
+                    use_exposure_floor=use_exposure_floor,
+                    external_p_exposed=ext_p,
+                    hard_exclude_tau=hard_exclude_tau if use_exposure_floor else None,
                 )
                 .squeeze(0)
                 .float()
@@ -290,11 +295,15 @@ def run_ost046_exposure_check(
     mammoth_path: Path,
     out_dir: Path,
     exposure_model: StandaloneBoneExposureNet | None = None,
+    hard_exclude_tau: float | None = None,
+    sem_tagger: Any | None = None,
+    semantic_exposure_targets: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """OST-046: Before/after visual close-ups of T. rex teeth and Mammuthus tusks for is_exposed floor modulation."""
     cases = [
         {
             "slug": "trex_jaws",
+            "target_slug": "trex",
             "label": "T. rex Skull & Teeth",
             "path": trex_path,
             "clade": "crocodylia",
@@ -305,6 +314,7 @@ def run_ost046_exposure_check(
         },
         {
             "slug": "mammuthus_tusks",
+            "target_slug": "mammuthus",
             "label": "Mammuthus Skull & Tusks",
             "path": mammoth_path,
             "clade": "mammalia",
@@ -333,6 +343,14 @@ def run_ost046_exposure_check(
         clade_id = torch.tensor([CLADE_TO_ID[c["clade"]]], dtype=torch.long, device=device)
         trait_ids = torch.tensor([encode_traits(c["traits"])], dtype=torch.long, device=device)
 
+        use_sem_here = sem_tagger is not None and (
+            c["target_slug"] in semantic_exposure_targets or getattr(model, "use_semantic_exposure", False)
+        )
+        sem_p_exp_t = None
+        if use_sem_here:
+            sem_out = sem_tagger.tag_points(b_pts, normals=b_nrm)
+            sem_p_exp_t = torch.from_numpy(sem_out["is_exposed"].astype(np.float32)).unsqueeze(0).to(device)
+
         with torch.no_grad():
             exp_ctx = (
                 _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
@@ -342,17 +360,25 @@ def run_ost046_exposure_check(
             bone_p_exp = (
                 _predict_external_exposure(exposure_model, exp_ctx, b_pts_t)
                 if (exposure_model is not None and exp_ctx is not None)
-                else None
+                else sem_p_exp_t
             )
-            ctx = model.encode_context(
-                bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False, bone_p_exposed=bone_p_exp
+            ctx_base = model.encode_context(
+                bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False, bone_p_exposed=None
             )
-            _, aux = model.decode_queries(ctx, b_pts_t, return_aux=True)
+            _, aux = model.decode_queries(ctx_base, b_pts_t, return_aux=True)
             if bone_p_exp is not None:
-                p_exp = bone_p_exp.squeeze(0).cpu().numpy()
+                p_exp_t = bone_p_exp
             else:
-                p_exp = torch.sigmoid(aux["pred_exposed_logits"]).squeeze(0).cpu().numpy()
+                p_exp_t = torch.sigmoid(aux["pred_exposed_logits"])
+            p_exp = p_exp_t.squeeze(0).cpu().numpy()
             p_den = aux["pred_density"].squeeze(0).cpu().numpy()
+            ctx_after = (
+                model.encode_context(
+                    bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False, bone_p_exposed=p_exp_t
+                )
+                if (bone_p_exp is not None or hard_exclude_tau is not None)
+                else ctx_base
+            )
 
         # Find anterior/protrusion center along longest horizontal axis (-min end)
         ext = b_pts.max(axis=0) - b_pts.min(axis=0)
@@ -361,10 +387,10 @@ def run_ost046_exposure_check(
         zoom_center = b_pts[ant_mask].mean(axis=0)
         zoom_span = 0.35
 
-        m_before = _local_mc(model, ctx, device, zoom_center, zoom_span, grid_res=128, use_exposure_floor=False)
+        m_before = _local_mc(model, ctx_base, device, zoom_center, zoom_span, grid_res=128, use_exposure_floor=False)
         m_after = _local_mc(
             model,
-            ctx,
+            ctx_after,
             device,
             zoom_center,
             zoom_span,
@@ -372,11 +398,12 @@ def run_ost046_exposure_check(
             use_exposure_floor=True,
             exposure_model=exposure_model,
             exp_ctx=exp_ctx,
+            hard_exclude_tau=hard_exclude_tau,
         )
-        m_tight_before = _local_mc(model, ctx, device, zoom_center, 0.18, grid_res=96, use_exposure_floor=False)
+        m_tight_before = _local_mc(model, ctx_base, device, zoom_center, 0.18, grid_res=96, use_exposure_floor=False)
         m_tight_after = _local_mc(
             model,
-            ctx,
+            ctx_after,
             device,
             zoom_center,
             0.18,
@@ -384,13 +411,20 @@ def run_ost046_exposure_check(
             use_exposure_floor=True,
             exposure_model=exposure_model,
             exp_ctx=exp_ctx,
+            hard_exclude_tau=hard_exclude_tau,
         )
         b_crop = _crop_mesh(_decimate(b_norm, 20000), zoom_center, zoom_span)
 
         ax1 = fig.add_subplot(2, 3, row * 3 + 1, projection="3d", facecolor="#0f172a")
         _plot_panel(ax1, b_crop, _decimate(m_before, 15000) if m_before else None, c["elev"], c["azim"], zoom_center, zoom_span, f"{c['label']}\nBefore (fixed 0.02 floor)")
 
-        after_tag = "Approach B is_exposed" if exposure_model is not None else "OST-039 is_exposed"
+        after_tag = (
+            f"Hard excl tau={hard_exclude_tau:.2f}"
+            if hard_exclude_tau is not None
+            else ("Approach B is_exposed" if exposure_model is not None else "OST-039 is_exposed")
+        )
+        if use_sem_here:
+            after_tag += " + CLIPSeg"
         ax2 = fig.add_subplot(2, 3, row * 3 + 2, projection="3d", facecolor="#0f172a")
         _plot_panel(ax2, b_crop, _decimate(m_after, 15000) if m_after else None, c["elev"], c["azim"], zoom_center, zoom_span, f"{c['label']}\nAfter ({after_tag})")
 
@@ -522,6 +556,8 @@ def run_full_eval_suite(
     exposure_ckpt_path: Path | None = None,
     smin_fallback: bool = False,
     smin_k: float = 0.08,
+    hard_exclude_tau: float | None = None,
+    semantic_exposure_targets: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Run OST-047 overviews/closeups + OST-046 exposure + OST-052/055/063 automated QA across all available targets."""
     from scipy.ndimage import gaussian_filter
@@ -545,7 +581,7 @@ def run_full_eval_suite(
         exposure_model.eval()
 
     sem_tagger = None
-    if getattr(model, "use_semantic_exposure", False) and exposure_model is None:
+    if (getattr(model, "use_semantic_exposure", False) or len(semantic_exposure_targets) > 0) and exposure_model is None:
         from src.model.semantic_exposure import MultiViewSemanticExposureTagger
 
         sem_tagger = MultiViewSemanticExposureTagger(device=str(device))
@@ -597,7 +633,15 @@ def run_full_eval_suite(
     mammoth_p = targets_dir / "smithsonian_mammuthus.glb"
     if trex_p.exists() and mammoth_p.exists():
         ost046_res = run_ost046_exposure_check(
-            model, device, trex_p, mammoth_p, out_dir, exposure_model=exposure_model
+            model,
+            device,
+            trex_p,
+            mammoth_p,
+            out_dir,
+            exposure_model=exposure_model,
+            hard_exclude_tau=hard_exclude_tau,
+            sem_tagger=sem_tagger,
+            semantic_exposure_targets=semantic_exposure_targets,
         )
 
     for spec in target_specs:
@@ -629,8 +673,11 @@ def run_full_eval_suite(
         clade_id = torch.tensor([CLADE_TO_ID[spec["clade"]]], dtype=torch.long, device=device)
         trait_ids = torch.tensor([encode_traits(spec["traits"])], dtype=torch.long, device=device)
 
+        use_sem_here = sem_tagger is not None and (
+            spec["slug"] in semantic_exposure_targets or getattr(model, "use_semantic_exposure", False)
+        )
         sem_p_exp_t = None
-        if sem_tagger is not None:
+        if use_sem_here:
             sem_out = sem_tagger.tag_points(b_pts, normals=b_nrm)
             sem_p_exp_t = torch.from_numpy(sem_out["is_exposed"].astype(np.float32)).unsqueeze(0).to(device)
 
@@ -654,6 +701,25 @@ def run_full_eval_suite(
                 sample_z=False,
                 bone_p_exposed=bone_p_exp,
             )
+            if bone_p_exp is None and hard_exclude_tau is not None:
+                _, aux_b = model.decode_queries(ctx, b_pts_t, return_aux=True)
+                p_exp_t = torch.sigmoid(aux_b["pred_exposed_logits"])
+                ctx = model.encode_context(
+                    bone_in,
+                    clade_ids=clade_id,
+                    trait_ids=trait_ids,
+                    body_region_ids=reg_id,
+                    preservation_state_ids=pres_id,
+                    sample_z=False,
+                    bone_p_exposed=p_exp_t,
+                )
+                p_exp = p_exp_t.squeeze(0).float().cpu().numpy()
+            elif bone_p_exp is not None:
+                p_exp = bone_p_exp.squeeze(0).float().cpu().numpy()
+            else:
+                _, aux_b = model.decode_queries(ctx, b_pts_t, return_aux=True)
+                p_exp = torch.sigmoid(aux_b["pred_exposed_logits"]).squeeze(0).float().cpu().numpy()
+
             preds = []
             for i in range(0, len(grid_pts), 32768):
                 chunk = torch.from_numpy(grid_pts[i : i + 32768]).unsqueeze(0).to(device)
@@ -664,20 +730,17 @@ def run_full_eval_suite(
                 )
                 preds.append(
                     model.decode_queries(
-                        ctx, chunk, use_exposure_floor=True, external_p_exposed=ext_p
+                        ctx,
+                        chunk,
+                        use_exposure_floor=True,
+                        external_p_exposed=ext_p,
+                        hard_exclude_tau=hard_exclude_tau,
                     )
                     .squeeze(0)
                     .float()
                     .cpu()
                     .numpy()
                 )
-            if exposure_model is not None and exp_ctx is not None:
-                p_exp = _predict_external_exposure(exposure_model, exp_ctx, b_pts_t).squeeze(0).float().cpu().numpy()
-            elif sem_p_exp_t is not None:
-                p_exp = sem_p_exp_t.squeeze(0).float().cpu().numpy()
-            else:
-                _, aux_b = model.decode_queries(ctx, b_pts_t, return_aux=True)
-                p_exp = torch.sigmoid(aux_b["pred_exposed_logits"]).squeeze(0).float().cpu().numpy()
 
         from scipy.ndimage import binary_fill_holes
 
@@ -761,7 +824,10 @@ def main() -> None:
     parser.add_argument("--bone-sampling", choices=["uniform", "curvature"], default="uniform")
     parser.add_argument("--smin-fallback", action="store_true")
     parser.add_argument("--smin-k", type=float, default=0.08)
+    parser.add_argument("--hard-exclude-tau", type=float, default=None, help="OST-138: Hard d_bone exclusion threshold for p_exposed")
+    parser.add_argument("--semantic-exposure-targets", default="", help="Comma-separated target slugs (e.g. trex) for zero-shot 2D->3D semantic masks")
     args = parser.parse_args()
+    sem_targets = tuple(s.strip() for s in args.semantic_exposure_targets.split(",") if s.strip())
     run_full_eval_suite(
         ckpt_path=args.ckpt,
         targets_dir=args.targets_dir,
@@ -775,6 +841,8 @@ def main() -> None:
         exposure_ckpt_path=args.exposure_ckpt,
         smin_fallback=args.smin_fallback,
         smin_k=args.smin_k,
+        hard_exclude_tau=args.hard_exclude_tau,
+        semantic_exposure_targets=sem_targets,
     )
 
 

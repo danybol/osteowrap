@@ -353,20 +353,30 @@ class HybridHullEikonalSDF(nn.Module):
         return_aux: bool = False,
         stop_grad_exposure: bool = True,
         external_p_exposed: torch.Tensor | None = None,
+        hard_exclude_tau: float | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
         b_exp = ctx.get("bone_p_exposed")
-        if self.use_semantic_exposure and b_exp is not None:
+        use_hard_excl = (hard_exclude_tau is not None) or self.use_semantic_exposure
+        excl_thresh = float(hard_exclude_tau) if hard_exclude_tau is not None else 0.50
+        min_exp_dist: torch.Tensor | None = None
+        min_endo_dist: torch.Tensor | None = None
+        eff_mask: torch.Tensor | None = None
+        if use_hard_excl and b_exp is not None:
             from src.model.geometry import _safe_cdist
 
             dists_all = _safe_cdist(q_rms, ctx["b_xyz_rms"])
-            exp_mask = (b_exp >= 0.50).unsqueeze(1)  # (B, 1, N)
+            exp_mask = (b_exp >= excl_thresh).unsqueeze(1)  # (B, 1, N)
             # Ensure at least some endoskeletal points remain unmasked per batch item
             all_exp = exp_mask.all(dim=-1, keepdim=True)
             eff_mask = torch.where(all_exp, torch.zeros_like(exp_mask), exp_mask)
             dists_endo = dists_all + eff_mask.to(dists_all.dtype) * 100.0
             tau = 0.025
             min_bone_dist = -tau * torch.logsumexp(-dists_endo / tau, dim=-1, keepdim=True)
+            if hard_exclude_tau is not None and bool(eff_mask.any().item()):
+                dists_exp = dists_all + (~eff_mask).to(dists_all.dtype) * 100.0
+                min_exp_dist = dists_exp.min(dim=-1).values
+                min_endo_dist = dists_endo.min(dim=-1).values
         else:
             min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.025)
         sv_out: dict[str, torch.Tensor] | None = None
@@ -497,11 +507,11 @@ class HybridHullEikonalSDF(nn.Module):
                     thickness = thickness * (1.0 - 0.92 * exp_gate)
                 else:
                     thickness = thickness * (1.0 - 0.85 * p_exp_mod)
-            elif b_exp is not None and getattr(self, "use_exposed_exclusion", True):
+            elif b_exp is not None and (getattr(self, "use_exposed_exclusion", True) or hard_exclude_tau is not None):
                 nn_b = torch.cdist(q_rms.detach(), ctx["b_xyz_rms"], p=2).argmin(dim=-1)
                 q_b_exp = b_exp.to(p_exp_mod.dtype)[b_idx, nn_b]
                 prox_w = torch.exp(-((min_bone_dist.squeeze(-1).detach() / 0.05) ** 2))
-                exp_gate = torch.sigmoid(10.0 * (q_b_exp * prox_w - 0.50))
+                exp_gate = torch.sigmoid(10.0 * (q_b_exp * prox_w - excl_thresh))
                 thickness = thickness * (1.0 - 0.92 * exp_gate)
 
         if self.zero_alpha:
@@ -552,6 +562,9 @@ class HybridHullEikonalSDF(nn.Module):
         else:
             base_sdf = (1.0 - alpha) * min_bone_dist.squeeze(-1) + alpha * bridged_sdf.squeeze(-1)
             sdf_rms = base_sdf - thickness
+        if min_exp_dist is not None and min_endo_dist is not None:
+            near_exp_surface = (min_exp_dist < min_endo_dist) & (min_exp_dist <= 0.06)
+            sdf_rms = torch.where(near_exp_surface, torch.clamp(sdf_rms, min=0.002), sdf_rms)
         pred_sdf = sdf_rms * ctx["rms"].squeeze(-1)
 
         if return_aux:

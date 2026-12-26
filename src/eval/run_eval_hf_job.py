@@ -42,6 +42,8 @@ def main() -> None:
     parser.add_argument("--bone-sampling", choices=["uniform", "curvature"], default="uniform")
     parser.add_argument("--smin-fallback", action="store_true")
     parser.add_argument("--smin-k", type=float, default=0.08)
+    parser.add_argument("--hard-exclude-tau", type=float, default=None)
+    parser.add_argument("--semantic-exposure-targets", default="")
     args = parser.parse_args()
 
     token = os.environ.get("HF_TOKEN")
@@ -61,6 +63,7 @@ def main() -> None:
     )
     targets_dir = ds_dir / "fossils"
     out_dir = Path("outputs") / args.run_tag
+    sem_targets = tuple(s.strip() for s in args.semantic_exposure_targets.split(",") if s.strip())
 
     run_full_eval_suite(
         ckpt_path=ckpt_path,
@@ -75,6 +78,8 @@ def main() -> None:
         exposure_ckpt_path=exp_ckpt_path,
         smin_fallback=args.smin_fallback,
         smin_k=args.smin_k,
+        hard_exclude_tau=args.hard_exclude_tau,
+        semantic_exposure_targets=sem_targets,
     )
 
     if token:
