@@ -725,6 +725,48 @@ def check_air_gap_webbing(
     }
 
 
+def check_endoskeleton_containment(
+    skin: trimesh.Trimesh,
+    b_pts: np.ndarray,
+    p_exposed: np.ndarray | None = None,
+    thresh: float = 0.50,
+) -> dict[str, Any]:
+    """OST-124: Score bone containment strictly on endoskeletal bone and verify protrusion on exposed structures."""
+    if len(skin.faces) < 4 or len(b_pts) == 0:
+        return {"endo_containment_rate": 0.0, "exposed_protrusion_rate": 0.0, "n_exposed": 0, "status": "FAIL"}
+    exp_mask = (np.asarray(p_exposed, dtype=np.float32) >= thresh) if p_exposed is not None else np.zeros(len(b_pts), dtype=bool)
+    endo_pts = b_pts[~exp_mask]
+    if len(endo_pts) == 0:
+        endo_pts = b_pts
+    if len(endo_pts) > 2048:
+        idx = np.linspace(0, len(endo_pts) - 1, 2048, dtype=int)
+        endo_pts = endo_pts[idx]
+    contains = np.asarray(skin.contains(endo_pts), dtype=bool)
+    endo_rate = float(np.mean(contains))
+
+    n_exp = int(np.sum(exp_mask))
+    prot_rate = 1.0
+    if n_exp > 0:
+        exp_pts = b_pts[exp_mask]
+        if len(exp_pts) > 1024:
+            idx_e = np.linspace(0, len(exp_pts) - 1, 1024, dtype=int)
+            exp_pts = exp_pts[idx_e]
+        exp_in = np.asarray(skin.contains(exp_pts), dtype=bool)
+        prot_rate = float(1.0 - np.mean(exp_in))
+
+    status = _gate(
+        endo_rate,
+        pass_ok=(endo_rate >= 0.97 and (n_exp == 0 or prot_rate >= 0.50)),
+        warn_ok=(endo_rate >= 0.90),
+    )
+    return {
+        "endo_containment_rate": round(endo_rate, 4),
+        "exposed_protrusion_rate": round(prot_rate, 4),
+        "n_exposed": n_exp,
+        "status": status,
+    }
+
+
 def run_qa_for_specimen(
     bone: trimesh.Trimesh,
     skin: trimesh.Trimesh,
@@ -783,6 +825,7 @@ def run_qa_for_specimen(
         )
 
     if b_pts is not None and p_exposed is not None:
+        checks["endoskeleton_containment"] = check_endoskeleton_containment(skin, b_pts, p_exposed=p_exposed)
         roi_m, ctrl_m = select_fossil_exposure_roi(b_pts, slug=slug)
         checks["roi_exposure"] = compute_roi_exposure_metrics(
             b_pts,

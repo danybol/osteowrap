@@ -629,6 +629,14 @@ def run_full_eval_suite(
         clade_id = torch.tensor([CLADE_TO_ID[spec["clade"]]], dtype=torch.long, device=device)
         trait_ids = torch.tensor([encode_traits(spec["traits"])], dtype=torch.long, device=device)
 
+        sem_p_exp_t = None
+        if getattr(model, "use_semantic_exposure", False) and exposure_model is None:
+            from src.model.semantic_exposure import MultiViewSemanticExposureTagger
+
+            tagger = MultiViewSemanticExposureTagger(device=str(device))
+            sem_out = tagger.tag_points(b_pts, normals=b_nrm)
+            sem_p_exp_t = torch.from_numpy(sem_out["p_exposed"]).unsqueeze(0).to(device)
+
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
             exp_ctx = (
                 _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
@@ -638,7 +646,7 @@ def run_full_eval_suite(
             bone_p_exp = (
                 _predict_external_exposure(exposure_model, exp_ctx, b_pts_t)
                 if (exposure_model is not None and exp_ctx is not None)
-                else None
+                else sem_p_exp_t
             )
             ctx = model.encode_context(
                 bone_in,
@@ -668,6 +676,8 @@ def run_full_eval_suite(
                 )
             if exposure_model is not None and exp_ctx is not None:
                 p_exp = _predict_external_exposure(exposure_model, exp_ctx, b_pts_t).squeeze(0).float().cpu().numpy()
+            elif sem_p_exp_t is not None:
+                p_exp = sem_p_exp_t.squeeze(0).float().cpu().numpy()
             else:
                 _, aux_b = model.decode_queries(ctx, b_pts_t, return_aux=True)
                 p_exp = torch.sigmoid(aux_b["pred_exposed_logits"]).squeeze(0).float().cpu().numpy()

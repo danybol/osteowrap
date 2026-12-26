@@ -204,6 +204,11 @@ def train_cvae_sdf(
     zero_alpha: bool = False,
     smin_fallback: bool = False,
     smin_k: float = 0.08,
+    use_spherical_visibility: bool = False,
+    sv_num_rays: int = 48,
+    sv_r_hit: float = 0.055,
+    sv_t_max: float = 1.25,
+    use_semantic_exposure: bool = False,
 ):
     model = (
         HybridHullEikonalSDF(
@@ -220,13 +225,18 @@ def train_cvae_sdf(
             zero_alpha=zero_alpha,
             smin_fallback=smin_fallback,
             smin_k=smin_k,
+            use_spherical_visibility=use_spherical_visibility,
+            sv_num_rays=sv_num_rays,
+            sv_r_hit=sv_r_hit,
+            sv_t_max=sv_t_max,
+            use_semantic_exposure=use_semantic_exposure,
         ).to(device)
         if hybrid
         else CVAEEikonalSDF(num_freqs=num_freqs, num_tokens=num_tokens).to(device)
     )
     arch_label = "hybrid_sdf" if hybrid else "cvae_sdf"
     print(
-        f"Arch={arch_label} | Params={model.count_parameters():,} | query_mode={query_mode} | zero_alpha={zero_alpha} | num_tokens={num_tokens}({anchor_sampling}) "
+        f"Arch={arch_label} | Params={model.count_parameters():,} | query_mode={query_mode} | zero_alpha={zero_alpha} | sv={use_spherical_visibility}(R={sv_num_rays}) | num_tokens={num_tokens}({anchor_sampling}) "
         f"| num_freqs={num_freqs}(anneal={pe_anneal}) | knn_bypass={use_local_knn_bypass}(k={local_knn_k}) "
         f"| roi_q={roi_query_frac} | bridged_res={bridged_grid_res} | min_t={min_thickness} "
         f"| gate_t={gate_thickness_by_alpha} | under_w={under_weight} | torso_only={torso_only_bridged}"
@@ -356,6 +366,18 @@ def train_cvae_sdf(
             # Prevent prior std collapse (OST-029)
             l_prior_floor = F.relu(-2.5 - ctx["prior_logvar"]).mean()
             loss = l_sdf + 0.05 * l_eik + kl_w * l_kl + 0.01 * l_prior_floor
+
+            # OST-124: Supervise exposed-class vertices to sit at SDF >= 0 (clean socket/gumline termination)
+            if hybrid and use_semantic_exposure and "bone_p_exposed" in ctx and ctx["bone_p_exposed"] is not None:
+                b_exp_mask = ctx["bone_p_exposed"] >= 0.50
+                if bool(b_exp_mask.any().item()):
+                    b_sub_idx = torch.linspace(0, bone_in.shape[1] - 1, steps=min(512, bone_in.shape[1]), device=device).long()
+                    b_sub_xyz = bone_in[:, b_sub_idx, :3]
+                    b_sub_exp = b_exp_mask[:, b_sub_idx]
+                    if bool(b_sub_exp.any().item()):
+                        sdf_b_exp = model.decode_queries(ctx, b_sub_xyz, use_exposure_floor=True)
+                        l_exp_protrude = (F.relu(-sdf_b_exp) * b_sub_exp.float()).sum() / b_sub_exp.float().sum().clamp(min=1.0)
+                        loss = loss + 0.15 * l_exp_protrude
 
             # OST-049: Spatial SDF curvature & alpha(q) smoothness penalty
             if hybrid and "alpha" in ctx:
@@ -800,6 +822,11 @@ def main() -> None:
     parser.add_argument("--zero-alpha", action="store_true", help="Zero-Alpha Single-Head Residual SDF (input-only cavity features)")
     parser.add_argument("--smin-fallback", action="store_true", help="OST-109: Conditional Eikonal-safe smin fallback inside torso OBB")
     parser.add_argument("--smin-k", type=float, default=0.08, help="Smooth-union k for OST-109 smin fallback")
+    parser.add_argument("--use-spherical-visibility", action="store_true", help="OST-119: GPU ray-cast Spherical Visibility & SH cavity features")
+    parser.add_argument("--sv-num-rays", type=int, default=48, help="Number of Fibonacci-sphere rays for OST-119")
+    parser.add_argument("--sv-r-hit", type=float, default=0.055, help="Surfel hit radius in RMS space for OST-119")
+    parser.add_argument("--sv-t-max", type=float, default=1.25, help="Ray truncation distance in RMS space for OST-119")
+    parser.add_argument("--use-semantic-exposure", action="store_true", help="OST-124: Endoskeleton-only d_bone + semantic exposure kNN channel")
     parser.add_argument("--roi-query-frac", type=float, default=0.0, help="Fraction of batch queries from near-surface peripheral/exposed ROI")
     parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
@@ -863,6 +890,11 @@ def main() -> None:
         model_kwargs["zero_alpha"] = args.zero_alpha
         model_kwargs["smin_fallback"] = args.smin_fallback
         model_kwargs["smin_k"] = args.smin_k
+        model_kwargs["use_spherical_visibility"] = args.use_spherical_visibility
+        model_kwargs["sv_num_rays"] = args.sv_num_rays
+        model_kwargs["sv_r_hit"] = args.sv_r_hit
+        model_kwargs["sv_t_max"] = args.sv_t_max
+        model_kwargs["use_semantic_exposure"] = args.use_semantic_exposure
         model, best_val = train_cvae_sdf(
             train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
             hybrid=True, num_freqs=args.num_freqs, bridged_grid_res=args.bridged_grid_res,
@@ -880,6 +912,11 @@ def main() -> None:
             zero_alpha=args.zero_alpha,
             smin_fallback=args.smin_fallback,
             smin_k=args.smin_k,
+            use_spherical_visibility=args.use_spherical_visibility,
+            sv_num_rays=args.sv_num_rays,
+            sv_r_hit=args.sv_r_hit,
+            sv_t_max=args.sv_t_max,
+            use_semantic_exposure=args.use_semantic_exposure,
         )
         prefix = "osteowrap-hybrid-sdf"
     elif args.arch == "shell_sdf":

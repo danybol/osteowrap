@@ -10,6 +10,7 @@
 #   "matplotlib>=3.8",
 #   "pillow>=10.0",
 #   "huggingface-hub>=0.24",
+#   "transformers>=4.44",
 #   "osteowrap @ git+https://github.com/danybol/osteowrap.git@main",
 # ]
 # ///

@@ -17,6 +17,7 @@ from src.model.geometry import (
     smooth_min_cdist,
     smooth_min_sdf,
 )
+from src.model.spherical_visibility import SPHERICAL_VIS_DIM, compute_spherical_visibility_sh
 from src.model.transformer import CrossAttentionBlock
 
 
@@ -50,6 +51,11 @@ class HybridHullEikonalSDF(nn.Module):
         smin_fallback: bool = False,
         smin_k: float = 0.08,
         use_exposed_exclusion: bool = True,
+        use_spherical_visibility: bool = False,
+        sv_num_rays: int = 48,
+        sv_r_hit: float = 0.055,
+        sv_t_max: float = 1.25,
+        use_semantic_exposure: bool = False,
     ) -> None:
         super().__init__()
         if query_mode not in ("pe_bypass", "unified_knn", "two_stage_knn"):
@@ -70,6 +76,11 @@ class HybridHullEikonalSDF(nn.Module):
         self.smin_fallback = smin_fallback
         self.smin_k = smin_k
         self.use_exposed_exclusion = use_exposed_exclusion
+        self.use_spherical_visibility = use_spherical_visibility
+        self.sv_num_rays = sv_num_rays
+        self.sv_r_hit = sv_r_hit
+        self.sv_t_max = sv_t_max
+        self.use_semantic_exposure = use_semantic_exposure
         self.pe_progress: float = 1.0
 
         self.bone_encoder = MultiScaleLocalBoneEncoder(
@@ -128,9 +139,10 @@ class HybridHullEikonalSDF(nn.Module):
         eff_query_freqs = num_freqs if query_mode == "pe_bypass" else min(num_freqs, 2)
         self._query_pe_freqs = eff_query_freqs
         pos_dim = 3 + 3 * 2 * eff_query_freqs
-        # Query features: pos_enc(q_rms) + min_bone_dist + bridged_sdf + local_q(3)
+        cavity_dim = SPHERICAL_VIS_DIM if use_spherical_visibility else 1
+        # Query features: pos_enc(q_rms) + min_bone_dist + cavity_feats (bridged_sdf or spherical_vis) + local_q(3)
         self.query_embed = nn.Sequential(
-            nn.Linear(pos_dim + 2 + 3, d_model),
+            nn.Linear(pos_dim + 1 + cavity_dim + 3, d_model),
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
@@ -177,10 +189,11 @@ class HybridHullEikonalSDF(nn.Module):
         nn.init.zeros_(self.bone_exp_proj.weight)
         nn.init.zeros_(self.bone_exp_proj.bias)
 
-        # OST-104 / OST-111 / OST-113: Local high-res kNN geometry encoder
+        # OST-104 / OST-111 / OST-113 / OST-124: Local high-res kNN geometry encoder
         if use_local_knn_bypass or query_mode in ("unified_knn", "two_stage_knn"):
+            knn_in_dim = 9 if use_semantic_exposure else 8
             self.local_knn_mlp = nn.Sequential(
-                nn.Linear(8, 64),
+                nn.Linear(knn_in_dim, 64),
                 nn.LayerNorm(64),
                 nn.GELU(),
                 nn.Linear(64, d_model),
@@ -297,26 +310,30 @@ class HybridHullEikonalSDF(nn.Module):
 
         z_tok = self.z_proj(z).unsqueeze(1)
         tokens = self.encoder(torch.cat([z_tok, c_tok.unsqueeze(1), r_tok, sc_tok, pres_tok, phys_tok, t_toks, b_tok], dim=1))
-        b_bridged_in = b_xyz_rms
-        if bone_p_exposed is not None and getattr(self, "use_exposed_exclusion", True):
-            b_bridged_in = b_xyz_rms.clone()
-            for bi in range(b):
-                non_exp = bone_p_exposed[bi] < 0.55
-                if int(non_exp.sum().item()) >= 64 and not bool(non_exp.all().item()):
-                    b_bridged_in[bi, ~non_exp] = b_xyz_rms[bi, non_exp][0]
-        bridged_vol = precompute_bridged_volume_rms(
-            b_bridged_in,
-            grid_res=self.bridged_grid_res,
-            close_radius=0.33,
-            flood_fill=True,
-            torso_only=self.torso_only_bridged,
-            region_ids=body_region_ids,
-        )
+        if self.use_spherical_visibility and self.zero_alpha and not self.smin_fallback:
+            bridged_vol = None
+        else:
+            b_bridged_in = b_xyz_rms
+            if bone_p_exposed is not None and getattr(self, "use_exposed_exclusion", True):
+                b_bridged_in = b_xyz_rms.clone()
+                for bi in range(b):
+                    non_exp = bone_p_exposed[bi] < 0.55
+                    if int(non_exp.sum().item()) >= 64 and not bool(non_exp.all().item()):
+                        b_bridged_in[bi, ~non_exp] = b_xyz_rms[bi, non_exp][0]
+            bridged_vol = precompute_bridged_volume_rms(
+                b_bridged_in,
+                grid_res=self.bridged_grid_res,
+                close_radius=0.33,
+                flood_fill=True,
+                torso_only=self.torso_only_bridged,
+                region_ids=body_region_ids,
+            )
         return {
             "centroid": centroid,
             "rms": rms,
             "b_xyz_rms": b_xyz_rms,
             "b_nrm_rms": bone_xyz_norm[..., 3:],
+            "bone_p_exposed": bone_p_exposed,
             "anchor_xyz": anchor_xyz,
             "anchor_frames": anchor_frames,
             "tokens": tokens,
@@ -338,15 +355,50 @@ class HybridHullEikonalSDF(nn.Module):
         external_p_exposed: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
         q_rms = normalize_by_rms(query_xyz, ctx["centroid"], ctx["rms"])
-        min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.025)
-        bridged_sdf = compute_bridged_sdf_rms(
-            ctx["b_xyz_rms"],
-            q_rms,
-            grid_res=self.bridged_grid_res,
-            close_radius=0.33,
-            flood_fill=True,
-            precomputed=ctx.get("bridged_vol"),
-        )
+        b_exp = ctx.get("bone_p_exposed")
+        if self.use_semantic_exposure and b_exp is not None:
+            from src.model.geometry import _safe_cdist
+
+            dists_all = _safe_cdist(q_rms, ctx["b_xyz_rms"])
+            exp_mask = (b_exp >= 0.50).unsqueeze(1)  # (B, 1, N)
+            # Ensure at least some endoskeletal points remain unmasked per batch item
+            all_exp = exp_mask.all(dim=-1, keepdim=True)
+            eff_mask = torch.where(all_exp, torch.zeros_like(exp_mask), exp_mask)
+            dists_endo = dists_all + eff_mask.to(dists_all.dtype) * 100.0
+            tau = 0.025
+            min_bone_dist = -tau * torch.logsumexp(-dists_endo / tau, dim=-1, keepdim=True)
+        else:
+            min_bone_dist = smooth_min_cdist(q_rms, ctx["b_xyz_rms"], tau=0.025)
+        sv_out: dict[str, torch.Tensor] | None = None
+        bridged_sdf: torch.Tensor | None = None
+        if self.use_spherical_visibility:
+            sv_out = compute_spherical_visibility_sh(
+                ctx["b_xyz_rms"],
+                q_rms,
+                num_rays=self.sv_num_rays,
+                r_hit=self.sv_r_hit,
+                t_max=self.sv_t_max,
+            )
+            cavity_feats = sv_out["features"]
+            if (not self.zero_alpha) or self.smin_fallback:
+                bridged_sdf = compute_bridged_sdf_rms(
+                    ctx["b_xyz_rms"],
+                    q_rms,
+                    grid_res=self.bridged_grid_res,
+                    close_radius=0.33,
+                    flood_fill=True,
+                    precomputed=ctx.get("bridged_vol"),
+                )
+        else:
+            bridged_sdf = compute_bridged_sdf_rms(
+                ctx["b_xyz_rms"],
+                q_rms,
+                grid_res=self.bridged_grid_res,
+                close_radius=0.33,
+                flood_fill=True,
+                precomputed=ctx.get("bridged_vol"),
+            )
+            cavity_feats = bridged_sdf
 
         a_dists = torch.cdist(q_rms, ctx["anchor_xyz"], p=2)
         nn_idx = a_dists.argmin(dim=-1)
@@ -356,7 +408,7 @@ class HybridHullEikonalSDF(nn.Module):
         local_q = torch.einsum("bqj,bqji->bqi", q_rms - nn_anchor, nn_frame)
 
         q_pe = self._encode_pos(q_rms, max_freqs=self._query_pe_freqs)
-        q_tok = self.query_embed(torch.cat([q_pe, min_bone_dist, bridged_sdf, local_q], dim=-1))
+        q_tok = self.query_embed(torch.cat([q_pe, min_bone_dist, cavity_feats, local_q], dim=-1))
 
         def _extract_knn_raw_chunk(qc: torch.Tensor) -> torch.Tensor:
             b_xyz = ctx["b_xyz_rms"]
@@ -369,6 +421,12 @@ class HybridHullEikonalSDF(nn.Module):
             dx = qc.unsqueeze(2) - nbr_xyz
             d_safe = torch.sqrt((dx**2).sum(dim=-1, keepdim=True) + 1e-6)
             n_dot = (dx * nbr_nrm).sum(dim=-1, keepdim=True)
+            if self.use_semantic_exposure:
+                if b_exp is not None:
+                    nbr_exp = b_exp.to(dx.dtype)[b_idx.unsqueeze(-1), nn_i].unsqueeze(-1)
+                else:
+                    nbr_exp = torch.zeros_like(d_safe)
+                return torch.cat([dx, nbr_nrm, d_safe, n_dot, nbr_exp], dim=-1)
             return torch.cat([dx, nbr_nrm, d_safe, n_dot], dim=-1)
 
         if self.query_mode == "unified_knn":
@@ -491,15 +549,19 @@ class HybridHullEikonalSDF(nn.Module):
         pred_sdf = sdf_rms * ctx["rms"].squeeze(-1)
 
         if return_aux:
-            aux = {
+            aux: dict[str, torch.Tensor] = {
                 "alpha": alpha,
                 "thickness": thickness,
                 "min_bone_dist": min_bone_dist.squeeze(-1),
-                "bridged_sdf": bridged_sdf.squeeze(-1),
                 "pred_density": torch.sigmoid(self.density_head(q_tok).squeeze(-1)),
                 "pred_material_logits": self.material_head(q_tok),
                 "pred_exposed_logits": exposed_logits,
             }
+            if bridged_sdf is not None:
+                aux["bridged_sdf"] = bridged_sdf.squeeze(-1)
+            if sv_out is not None:
+                aux["sv_ao_hit"] = sv_out["ao_hit"].squeeze(-1)
+                aux["sv_both_hit"] = sv_out["both_hit_frac"].squeeze(-1)
             return pred_sdf, aux
         return pred_sdf
 

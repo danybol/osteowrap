@@ -629,6 +629,11 @@ def run_scorecard_vs_baselines(
 
         # (b) & (c) bridged_sdf and neural
         bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1)).unsqueeze(0).to(device)
+        b_exp_t = (
+            torch.from_numpy(b_exp_mask.astype(np.float32)).unsqueeze(0).to(device)
+            if getattr(model, "use_semantic_exposure", False)
+            else None
+        )
         with torch.no_grad():
             ctx = model.encode_context(
                 bone_in,
@@ -640,13 +645,22 @@ def run_scorecard_vs_baselines(
                 log_physical_scale=torch.tensor([log_phys_scale], dtype=torch.float32, device=device),
                 has_physical_scale=torch.tensor([has_phys_scale], dtype=torch.bool, device=device),
                 sample_z=False,
+                bone_p_exposed=b_exp_t,
             )
             bsdf_chunks, neur_chunks = [], []
             rms = ctx["rms"].squeeze(-1)
+            b_vol = ctx.get("bridged_vol")
+            if b_vol is None:
+                b_vol = precompute_bridged_volume_rms(ctx["b_xyz_rms"], grid_res=model.bridged_grid_res, close_radius=0.33, flood_fill=True, torso_only=model.torso_only_bridged, region_ids=torch.tensor([region_id], dtype=torch.long, device=device))
             for i in range(0, len(gpts), 32768):
                 ch = torch.from_numpy(gpts[i : i + 32768]).unsqueeze(0).to(device)
                 pn, aux = model.decode_queries(ctx, ch, use_exposure_floor=True, return_aux=True)
-                bsdf_chunks.append((aux["bridged_sdf"] * rms).squeeze(0).cpu().numpy())
+                if "bridged_sdf" in aux:
+                    bsdf_chunks.append((aux["bridged_sdf"] * rms).squeeze(0).cpu().numpy())
+                else:
+                    ch_rms = normalize_by_rms(ch, ctx["centroid"], ctx["rms"])
+                    bs = compute_bridged_sdf_rms(ctx["b_xyz_rms"], ch_rms, grid_res=model.bridged_grid_res, close_radius=0.33, flood_fill=True, precomputed=b_vol).squeeze(-1)
+                    bsdf_chunks.append((bs * rms).squeeze(0).cpu().numpy())
                 neur_chunks.append(pn.squeeze(0).cpu().numpy())
 
         g_bridged = np.concatenate(bsdf_chunks, axis=0).reshape(grid_res, grid_res, grid_res)
