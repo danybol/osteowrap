@@ -198,7 +198,8 @@ def evaluate_val_scorecard(
     for p in val_files:
         with np.load(p) as d:
             b_pts = torch.from_numpy(d["bone_points"].astype(np.float32)).unsqueeze(0).to(device)
-            q_pts = torch.from_numpy(d["query_points"].astype(np.float32)).unsqueeze(0).to(device)
+            q_pts_np = d["query_points"].astype(np.float32)
+            q_pts = torch.from_numpy(q_pts_np).unsqueeze(0).to(device)
             q_sdf = d["query_sdf"].astype(np.float32)
             clade_id = torch.tensor([int(d["clade_id"]) if "clade_id" in d else 0], dtype=torch.long, device=device)
             trait_ids = torch.from_numpy(d["trait_ids"].astype(np.int64)).unsqueeze(0).to(device) if "trait_ids" in d else None
@@ -245,7 +246,7 @@ def evaluate_val_scorecard(
             pred_surf = b_pts.squeeze(0).cpu().numpy()[:2048]
 
         gt_surf_mask = np.abs(q_sdf) < 0.045
-        gt_surf = d["query_points"][gt_surf_mask] if gt_surf_mask.sum() >= 64 else d["query_points"][np.argsort(np.abs(q_sdf))[:512]]
+        gt_surf = q_pts_np[gt_surf_mask] if gt_surf_mask.sum() >= 64 else q_pts_np[np.argsort(np.abs(q_sdf))[:512]]
         sel = np.random.default_rng(42).choice(len(gt_surf), size=min(2048, len(gt_surf)), replace=len(gt_surf) < 2048)
         cd = chamfer_distance(
             torch.from_numpy(pred_surf.astype(np.float32)).unsqueeze(0).to(device),
