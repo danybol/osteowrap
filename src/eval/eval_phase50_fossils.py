@@ -37,18 +37,21 @@ from src.eval.eval_png_suite import (
     compute_anterior_cutoff,
 )
 from src.eval.highres_export import TARGET_SPECS
-from src.eval.qa_suite import (
-    check_air_gap_webbing,
-    check_axis_alignment,
-    check_cavity_bridging,
-    check_components,
-    check_limb_separation,
-    check_surface_smoothness,
-    prune_small_components,
-)
+from src.eval.qa_suite import run_qa_for_specimen
 from src.eval.showcase_render import render_specimen_showcase
 from src.model.direct_sdf import DirectMacroSDFNet
 from src.model.transformer import CLADE_TO_ID
+
+
+def _prune_small_components(mesh: trimesh.Trimesh, min_frac: float = 0.02) -> trimesh.Trimesh:
+    parts = mesh.split(only_watertight=False)
+    if len(parts) <= 1:
+        return mesh
+    total = max(sum(len(p.faces) for p in parts), 1)
+    kept = [p for p in parts if len(p.faces) / total >= min_frac]
+    if not kept:
+        kept = [max(parts, key=lambda p: len(p.faces))]
+    return trimesh.util.concatenate(kept)
 
 
 @torch.no_grad()
@@ -119,7 +122,7 @@ def infer_fossil_direct_sdf(
     skin = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
     if taubin_iters > 0:
         trimesh.smoothing.filter_taubin(skin, iterations=taubin_iters)
-    skin = prune_small_components(skin, min_frac=0.02)
+    skin = _prune_small_components(skin, min_frac=0.02)
     return b_norm, skin
 
 
@@ -169,26 +172,16 @@ def main() -> None:
         b_norm.export(out_dir / f"{slug}_bone.ply")
         skin.export(out_dir / f"{slug}_skin_{args.grid_res}.ply")
 
-        comp = check_components(skin)
-        lsep = check_limb_separation(b_norm, skin)
-        tfill = check_cavity_bridging(b_norm, skin)
-        web = check_air_gap_webbing(b_norm, skin)
-        lap = check_surface_smoothness(skin)
-        ax = check_axis_alignment(b_norm, skin)
-
+        qa = run_qa_for_specimen(bone=b_norm, skin=skin)
         rec = {
             "slug": slug,
             "taxon": spec["taxon"],
-            "components": comp["n_components"],
+            "overall_status": qa.get("overall_status"),
             "watertight": bool(skin.is_watertight),
-            "limb_sep": round(lsep.get("separation_rate", 0.0), 4),
-            "torso_fill": round(tfill.get("torso_fill_ratio", 0.0), 4),
-            "air_gap_web": round(web.get("web_fraction", 0.0), 4),
-            "laplacian": round(lap.get("mean_laplacian", 0.0), 4),
-            "axis_cos": round(ax.get("axis_cosine", 0.0), 4),
+            "checks": qa.get("checks", {}),
         }
         qa_results.append(rec)
-        print(f"[QA {slug}] {rec}")
+        print(f"[QA {slug}] status={rec['overall_status']} wt={rec['watertight']}")
 
         render_specimen_showcase(
             b_norm,
