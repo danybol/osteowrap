@@ -216,6 +216,8 @@ def train_cvae_sdf(
     sv_r_hit: float = 0.055,
     sv_t_max: float = 1.25,
     use_semantic_exposure: bool = False,
+    ext_concav_weight: float = 1.0,
+    head_section_weight: float = 1.0,
 ):
     model = (
         HybridHullEikonalSDF(
