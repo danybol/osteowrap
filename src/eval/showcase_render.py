@@ -66,36 +66,41 @@ def align_mesh_pair_pca(
     s_out.vertices = s_out.vertices @ rot_z.T
 
     if level_standing and len(b_out.vertices) > 16:
-        for _ in range(3):
+        v = b_out.vertices
+        ym = float(np.median(v[:, 1]))
+        y_span = float(v[:, 1].max() - v[:, 1].min())
+        torso = v[np.abs(v[:, 1] - ym) < 0.25 * y_span]
+        if len(torso) > 16:
+            z25, z75 = np.percentile(torso[:, 2], [25.0, 75.0])
+            bot = torso[torso[:, 2] <= z25].mean(axis=0)
+            top = torso[torso[:, 2] >= z75].mean(axis=0)
+            dx_roll = float(top[0] - bot[0])
+            dz_roll = float(top[2] - bot[2])
+            if abs(dz_roll) > 1e-4:
+                ry = float(np.clip(-np.arctan2(dx_roll, dz_roll), -np.deg2rad(20.0), np.deg2rad(20.0)))
+                cy, sy = np.cos(ry), np.sin(ry)
+                rot_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+                b_out.vertices = b_out.vertices @ rot_y.T
+                s_out.vertices = s_out.vertices @ rot_y.T
+
+        if not is_biped:
             v = b_out.vertices
-            xm = float(np.median(v[:, 0]))
-            p_l = v[v[:, 0] < xm]
-            p_r = v[v[:, 0] >= xm]
-            if len(p_l) > 0 and len(p_r) > 0:
-                il, ir = int(np.argmin(p_l[:, 2])), int(np.argmin(p_r[:, 2]))
-                dx = float(p_r[ir, 0] - p_l[il, 0])
-                dz = float(p_r[ir, 2] - p_l[il, 2])
-                if abs(dx) > 1e-4 and abs(dz) > 0.02:
-                    ry = float(np.clip(np.arctan2(dz, dx), -np.deg2rad(15.0), np.deg2rad(15.0)))
-                    cy, sy = np.cos(ry), np.sin(ry)
-                    rot_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
-                    b_out.vertices = b_out.vertices @ rot_y.T
-                    s_out.vertices = s_out.vertices @ rot_y.T
-            if not is_biped:
-                v = b_out.vertices
-                ym = float(np.median(v[:, 1]))
-                p_a = v[v[:, 1] < ym]
-                p_p = v[v[:, 1] >= ym]
-                if len(p_a) > 0 and len(p_p) > 0:
-                    ia, ip = int(np.argmin(p_a[:, 2])), int(np.argmin(p_p[:, 2]))
-                    dy = float(p_p[ip, 1] - p_a[ia, 1])
-                    dz = float(p_p[ip, 2] - p_a[ia, 2])
-                    if abs(dy) > 1e-4 and abs(dz) > 0.02:
-                        rx = float(np.clip(np.arctan2(-dz, dy), -np.deg2rad(15.0), np.deg2rad(15.0)))
-                        cx, sx = np.cos(rx), np.sin(rx)
-                        rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
-                        b_out.vertices = b_out.vertices @ rot_x.T
-                        s_out.vertices = s_out.vertices @ rot_x.T
+            ym = float(np.median(v[:, 1]))
+            p_front = v[v[:, 1] < ym]
+            p_back = v[v[:, 1] >= ym]
+            if len(p_front) > 8 and len(p_back) > 8:
+                zf = float(np.percentile(p_front[:, 2], 10.0))
+                zb = float(np.percentile(p_back[:, 2], 10.0))
+                yf = float(p_front[p_front[:, 2] <= zf, 1].mean())
+                yb = float(p_back[p_back[:, 2] <= zb, 1].mean())
+                dy_pitch = yb - yf
+                dz_pitch = zb - zf
+                if abs(dy_pitch) > 1e-4:
+                    rx = float(np.clip(-np.arctan2(dz_pitch, dy_pitch), -np.deg2rad(20.0), np.deg2rad(20.0)))
+                    cx, sx = np.cos(rx), np.sin(rx)
+                    rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+                    b_out.vertices = b_out.vertices @ rot_x.T
+                    s_out.vertices = s_out.vertices @ rot_x.T
     return b_out, s_out
 
 
