@@ -284,110 +284,22 @@ def skin_and_render(
     """Run osteowrap, compute inertia, build MJCF, verify MuJoCo, and render tight 4-view PNG."""
     meta = json.loads((rig_dir / "rig_metadata.json").read_text())
     bone_mesh = trimesh.load(meta["standing_skeleton_ply"], force="mesh")
-    centroid = bone_mesh.vertices.mean(axis=0)
-    radius = float(np.linalg.norm(bone_mesh.vertices - centroid, axis=1).max())
 
-    b_norm = bone_mesh.copy()
-    b_norm.vertices = (bone_mesh.vertices - centroid) / radius
-    b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 4096)
-    b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
+    from dino_rl.inject_mass import compute_segment_inertia_from_voxels, run_sdf_grid_prediction
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
-    clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
-    trait_ids = torch.tensor([encode_traits(traits)], dtype=torch.long, device=device)
-
-    model = CrossAttentionSDFTransformer().to(device)
-    model.load_state_dict(torch.load(ckpt_path, map_location=device)["model_state_dict"])
-    model.eval()
-
-    grid = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(grid, grid, grid, indexing="ij")
-    pts_norm = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
-
-    preds = []
-    with torch.no_grad():
-        for i in range(0, len(pts_norm), 8192):
-            chunk = torch.from_numpy(pts_norm[i : i + 8192]).unsqueeze(0).to(device)
-            preds.append(model(bone_in, chunk, clade_ids=clade_id, trait_ids=trait_ids).squeeze(0).cpu().numpy())
-    sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
-
-    verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
-    step = float((grid[-1] - grid[0]) / (grid_res - 1))
-    verts_world = (verts * step + float(grid[0])) * radius + centroid
-    env_mesh = trimesh.Trimesh(vertices=verts_world, faces=faces, process=True)
-    smoothing.filter_taubin(env_mesh, lamb=0.5, nu=-0.53, iterations=8)
-
+    env_mesh, _, inside_pts_world, voxel_size = run_sdf_grid_prediction(
+        bone_mesh, ckpt_path, clade=clade, traits=traits, grid_res=grid_res
+    )
     env_ply = rig_dir / "standing_envelope.ply"
     env_mesh.export(env_ply)
     out_glb = Path(f"outputs/{species}_standing.glb")
     export_glb(bone_mesh, env_mesh, out_glb)
 
-    # Mass & inertia slicing
-    inside_pts_world = pts_norm[sdf_grid.reshape(-1) < 0.0] * radius + centroid
-    voxel_size = step * radius
-    voxel_vol = voxel_size ** 3
-
-    seg_names = list(meta["segments"].keys())
-    s_pts_list, s_ids_list = [], []
-    for idx, name in enumerate(seg_names):
-        info = meta["segments"][name]
-        sm = trimesh.load(rig_dir / info["mesh_file"], force="mesh")
-        sm.vertices = sm.vertices + np.array(info["origin_world"], dtype=np.float64)
-        sp, _ = trimesh.sample.sample_surface(sm, min(max(len(sm.faces) * 2, 200), 1000))
-        s_pts_list.append(sp)
-        s_ids_list.append(np.full(len(sp), idx, dtype=np.int32))
-    _, nn_idx = cKDTree(np.vstack(s_pts_list)).query(inside_pts_world, k=1)
-    voxel_seg_ids = np.concatenate(s_ids_list)[nn_idx]
-
-    air_sac = {"torso": 0.85, "neck_head_frill": 0.90}
-    inert_segs = {}
-    total_mass, total_vol = 0.0, 0.0
-    for idx, name in enumerate(seg_names):
-        info = meta["segments"][name]
-        origin = np.array(info["origin_world"], dtype=np.float64)
-        sv = inside_pts_world[voxel_seg_ids == idx]
-        dens = 1000.0 * air_sac.get(name, 1.0)
-        if len(sv) >= 4:
-            vol = float(len(sv) * voxel_vol)
-            mass = max(vol * dens, 15.0)
-            com_w = sv.mean(axis=0)
-            com_l = com_w - origin
-            rel = sv - com_w
-            mv = mass / len(sv)
-            box_i = mv * (voxel_size ** 2) / 6.0
-            Ixx = float(np.sum(mv * (rel[:, 1] ** 2 + rel[:, 2] ** 2)) + len(sv) * box_i)
-            Iyy = float(np.sum(mv * (rel[:, 0] ** 2 + rel[:, 2] ** 2)) + len(sv) * box_i)
-            Izz = float(np.sum(mv * (rel[:, 0] ** 2 + rel[:, 1] ** 2)) + len(sv) * box_i)
-            Ixy = float(-np.sum(mv * rel[:, 0] * rel[:, 1]))
-            Ixz = float(-np.sum(mv * rel[:, 0] * rel[:, 2]))
-            Iyz = float(-np.sum(mv * rel[:, 1] * rel[:, 2]))
-            Imat = np.array([[Ixx, Ixy, Ixz], [Ixy, Iyy, Iyz], [Ixz, Iyz, Izz]])
-        else:
-            bl = np.array(info["bounds_local"])
-            ext = np.maximum(bl[1] - bl[0], 0.15)
-            vol = float(np.prod(ext) * 0.5)
-            mass = max(vol * dens, 15.0)
-            com_l = 0.5 * (bl[0] + bl[1])
-            Imat = np.diag([mass * (ext[1]**2 + ext[2]**2)/12, mass * (ext[0]**2 + ext[2]**2)/12, mass * (ext[0]**2 + ext[1]**2)/12])
-        Ireg, eig = _regularize_inertia_diag(Imat, mass)
-        total_mass += mass
-        total_vol += vol
-        inert_segs[name] = {
-            "num_voxels": int(len(sv)),
-            "volume_m3": round(vol, 4),
-            "density_kg_m3": round(dens, 1),
-            "mass_kg": round(mass, 2),
-            "com_local": com_l.round(5).tolist(),
-            "fullinertia": [round(float(v), 4) for v in [Ireg[0,0], Ireg[1,1], Ireg[2,2], Ireg[0,1], Ireg[0,2], Ireg[1,2]]],
-            "principal_inertia": eig.round(4).tolist(),
-        }
-
-    (rig_dir / "inertial_properties.json").write_text(json.dumps({
-        "clade": clade, "grid_res": grid_res,
-        "total_volume_m3": round(total_vol, 3), "total_mass_kg": round(total_mass, 2),
-        "segments": inert_segs,
-    }, indent=2))
+    inert = compute_segment_inertia_from_voxels(
+        rig_dir, meta, inside_pts_world, voxel_size, clade=clade, grid_res=grid_res
+    )
+    total_mass = float(inert["total_mass_kg"])
+    total_vol = float(inert["total_volume_m3"])
 
     xml_path = rig_dir / f"{species}.xml"
     build_mjcf(rig_dir, xml_path)

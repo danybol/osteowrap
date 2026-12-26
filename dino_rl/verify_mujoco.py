@@ -35,10 +35,13 @@ def verify_standing(
     total_mass = float(model.body_subtreemass[1])  # pelvis subtree
     expected_weight = total_mass * 9.81
 
-    foot_geom_ids = {
-        name: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"col_{name}")
-        for name in ("fl_foot", "fr_foot", "hl_foot", "hr_foot")
-    }
+    foot_geom_ids: dict[str, int] = {}
+    for name in ("fl_foot", "fr_foot", "hl_foot", "hr_foot"):
+        gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, f"col_{name}")
+        if gid >= 0:
+            foot_geom_ids[name] = gid
+    if not foot_geom_ids:
+        raise RuntimeError(f"No foot collision geoms (col_*_foot) found in {xml_path}")
     floor_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "floor")
 
     dt = float(model.opt.timestep)
@@ -132,7 +135,9 @@ def verify_standing(
     axes[1, 0].grid(alpha=0.3)
 
     # Support polygon & CoM projection
-    poly_order = ["fl_foot", "fr_foot", "hr_foot", "hl_foot", "fl_foot"]
+    poly_order = [k for k in ("fl_foot", "fr_foot", "hr_foot", "hl_foot") if k in foot_xy]
+    if len(poly_order) >= 2:
+        poly_order.append(poly_order[0])
     px = [foot_xy[k][0] for k in poly_order]
     py = [foot_xy[k][1] for k in poly_order]
     axes[1, 1].plot(px, py, "o-", color="#0f172a", lw=2, label="Foot Support Polygon")

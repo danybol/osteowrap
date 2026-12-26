@@ -398,27 +398,20 @@ def render_val_comparison(
     grid_res: int = 52,
 ) -> Path:
     """Standard model sanity check: side-by-side Real CT Skin vs. Predicted Skin on held-out val set."""
-    from skimage.measure import marching_cubes
     import torch
     from src.data.build_dataset import normalize_pair
-    from src.model.network import OsteoWrapNet
-    from src.model.transformer import CrossAttentionSDFTransformer
+    from src.model.checkpoint import (
+        build_bbox_padded_grid,
+        extract_mesh_from_sdf_grid,
+        load_model_from_checkpoint,
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model: torch.nn.Module = (
-        CrossAttentionSDFTransformer().to(device) if arch == "transformer" else OsteoWrapNet().to(device)
-    )
-    model.load_state_dict(torch.load(ckpt_path, map_location=device)["model_state_dict"])
-    model.eval()
+    model, resolved_arch, _ = load_model_from_checkpoint(ckpt_path, device, arch=arch)
 
     val_ids = sorted([p.stem for p in (dataset_dir / "val").glob("*.npz")])
     if not val_ids:
         raise RuntimeError(f"No validation .npz files found in {dataset_dir / 'val'}")
-
-    g = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
-    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
-    step = (g[-1] - g[0]) / (grid_res - 1)
 
     fig, axes = plt.subplots(len(val_ids), 3, figsize=(14, 4.2 * len(val_ids)), facecolor="#0f172a")
     if len(val_ids) == 1:
@@ -438,24 +431,24 @@ def render_val_comparison(
             clade_in = torch.tensor([c_id], dtype=torch.long, device=device)
             trait_in = torch.from_numpy(t_ids).unsqueeze(0).to(device)
 
+        grid_pts, g_min, step = build_bbox_padded_grid(b_norm.vertices, grid_res=grid_res, pad=0.45)
         preds = []
         with torch.no_grad():
+            if resolved_arch in ("cvae_sdf", "hybrid_sdf", "shell_sdf"):
+                ctx = model.encode_context(bone_in, clade_ids=clade_in, trait_ids=trait_in, sample_z=False)
             for i in range(0, len(grid_pts), 4096):
                 c = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
-                if arch == "transformer":
+                if resolved_arch in ("cvae_sdf", "hybrid_sdf", "shell_sdf"):
+                    preds.append(model.decode_queries(ctx, c).squeeze(0).cpu().numpy())
+                elif resolved_arch == "transformer":
                     preds.append(model(bone_in, c, clade_ids=clade_in, trait_ids=trait_in).squeeze(0).cpu().numpy())
                 else:
                     preds.append(model(bone_in, c).squeeze(0).cpu().numpy())
         sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
-        if sdf_grid.min() < 0.0 < sdf_grid.max():
-            level = 0.0
-        else:
-            level = float(0.5 * (sdf_grid.min() + sdf_grid.max()))
-        if sdf_grid.max() > sdf_grid.min() + 1e-6:
-            verts, faces, _, _ = marching_cubes(sdf_grid, level=level)
-            pred_mesh = trimesh.Trimesh(vertices=verts * step + g[0], faces=faces, process=True)
-            smoothing.filter_taubin(pred_mesh, lamb=0.5, nu=-0.53, iterations=8)
-        else:
+        pred_mesh = extract_mesh_from_sdf_grid(
+            sdf_grid, grid_min=g_min, step=step, smooth_sdf_sigma=0.35, taubin_iters=4, prune_islands=True
+        )
+        if pred_mesh is None:
             pred_mesh = trimesh.Trimesh()
 
         b_pts = b_norm.sample(2500)

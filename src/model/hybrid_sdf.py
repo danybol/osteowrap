@@ -497,6 +497,12 @@ class HybridHullEikonalSDF(nn.Module):
                     thickness = thickness * (1.0 - 0.92 * exp_gate)
                 else:
                     thickness = thickness * (1.0 - 0.85 * p_exp_mod)
+            elif b_exp is not None and getattr(self, "use_exposed_exclusion", True):
+                nn_b = torch.cdist(q_rms.detach(), ctx["b_xyz_rms"], p=2).argmin(dim=-1)
+                q_b_exp = b_exp.to(p_exp_mod.dtype)[b_idx, nn_b]
+                prox_w = torch.exp(-((min_bone_dist.squeeze(-1).detach() / 0.05) ** 2))
+                exp_gate = torch.sigmoid(10.0 * (q_b_exp * prox_w - 0.50))
+                thickness = thickness * (1.0 - 0.92 * exp_gate)
 
         if self.zero_alpha:
             alpha = torch.zeros_like(thickness)

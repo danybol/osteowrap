@@ -103,17 +103,11 @@ def run_val_diagnostic(
     out_dir: Path,
     grid_res: int = 96,
 ) -> dict[str, Any]:
+    from src.model.checkpoint import load_model_from_checkpoint
+
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    state = torch.load(ckpt_path, map_location=device)
-    model_kwargs = state.get("model_kwargs", {})
-    arch = state.get("arch", "hybrid_sdf")
-    if arch == "shell_sdf":
-        model: torch.nn.Module = CoarseToFineShellNet(**model_kwargs).to(device)
-    else:
-        model = HybridHullEikonalSDF(**model_kwargs).to(device)
-    model.load_state_dict(state["model_state_dict"], strict=False)
-    model.eval()
+    model, arch, _ = load_model_from_checkpoint(ckpt_path, device, strict=False)
 
     npz_files = sorted(val_dir.glob("*.npz"))
     gt_metrics: list[dict[str, float]] = []
@@ -205,7 +199,7 @@ def run_val_diagnostic(
             for i in range(0, len(gpts), 32768):
                 chunk = torch.from_numpy(gpts[i : i + 32768]).unsqueeze(0).to(device)
                 preds.append(model.decode_queries(ctx, chunk, use_exposure_floor=True).squeeze(0).cpu().numpy())
-        sdf_grid = gaussian_filter(np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res), sigma=0.85)
+        sdf_grid = gaussian_filter(np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res), sigma=0.35)
         inside = sdf_grid <= 0.0
         hollow_air = binary_fill_holes(inside) & (~inside)
         if np.any(hollow_air):
@@ -217,7 +211,7 @@ def run_val_diagnostic(
             verts = (verts - 1.0) * step + np.array([gx[0], gy[0], gz[0]], dtype=np.float32)
             pred_raw = trimesh.Trimesh(vertices=verts, faces=faces, process=True)
             pred_taub = pred_raw.copy()
-            trimesh.smoothing.filter_taubin(pred_taub, lamb=0.5, nu=-0.53, iterations=12)
+            trimesh.smoothing.filter_taubin(pred_taub, lamb=0.5, nu=-0.53, iterations=4)
 
             def _extract_m(m: trimesh.Trimesh) -> dict[str, float]:
                 sr = check_surface_roughness(m)
@@ -476,10 +470,13 @@ def compute_3d_scorecard(
         if np.sum(concav_mask) >= 10:
             ext_concavity_fp = float(np.mean(pred_occ[concav_mask]))
 
-    # 2. Signed Volume Ratio
-    gt_vol = float(abs(gt_mesh.volume))
-    pred_vol = float(abs(pred_mesh.volume))
-    vol_ratio = pred_vol / max(gt_vol, 1e-8)
+    # 2. Signed Volume Ratio (watertight mesh volume, or query-occupancy ratio fallback)
+    if gt_mesh.is_watertight and pred_mesh.is_watertight:
+        gt_vol = float(abs(gt_mesh.volume))
+        pred_vol = float(abs(pred_mesh.volume))
+        vol_ratio = pred_vol / max(gt_vol, 1e-8)
+    else:
+        vol_ratio = float(np.sum(pred_occ)) / max(float(np.sum(gt_occ)), 1.0)
 
     # 3. Surface F-Score @ 0.01, 0.02 + 4. HD95 + 5. Normal Consistency
     g_pts, g_fidx = trimesh.sample.sample_surface(gt_mesh, 8000)
@@ -545,17 +542,15 @@ def run_scorecard_vs_baselines(
     smin_k: float = 0.08,
 ) -> dict[str, Any]:
     """OST-094: Head-to-head 3D scorecard comparing Neural SDF vs Constant Dilation vs Raw bridged_sdf+Taubin12."""
+    from src.model.checkpoint import load_model_from_checkpoint
     from src.model.geometry import compute_bridged_sdf_rms, normalize_by_rms, precompute_bridged_volume_rms
 
     out_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    state = torch.load(ckpt_path, map_location=device)
-    model = HybridHullEikonalSDF(**state.get("model_kwargs", {})).to(device)
-    model.load_state_dict(state["model_state_dict"], strict=False)
-    if smin_fallback:
+    model, _, _ = load_model_from_checkpoint(ckpt_path, device, strict=False)
+    if smin_fallback and hasattr(model, "smin_fallback"):
         model.smin_fallback = True
         model.smin_k = float(smin_k)
-    model.eval()
 
     # Tune constant dilation radius to training median thickness
     train_meds = []

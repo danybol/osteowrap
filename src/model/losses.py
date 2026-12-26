@@ -155,8 +155,12 @@ def exposure_ranking_loss(
         neg = logits[b][neg_m]
         if len(pos) == 0 or len(neg) == 0:
             continue
-        p_sub = pos[: min(256, len(pos))].unsqueeze(1)
-        n_sub = neg[: min(512, len(neg))].unsqueeze(0)
+        if len(pos) > 256:
+            pos = pos[torch.randperm(len(pos), device=logits.device)[:256]]
+        if len(neg) > 512:
+            neg = neg[torch.randperm(len(neg), device=logits.device)[:512]]
+        p_sub = pos.unsqueeze(1)
+        n_sub = neg.unsqueeze(0)
         losses.append(F.relu(margin - (p_sub - n_sub)).mean())
     if not losses:
         return logits.sum() * 0.0

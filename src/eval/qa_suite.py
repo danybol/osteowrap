@@ -126,6 +126,8 @@ def check_alpha_smoothness(
     """(3) alpha(q) spatial gradient smoothness via finite differences around near-surface points."""
     if not hasattr(model, "decode_queries"):
         return {"alpha_mean": 0.0, "alpha_std": 0.0, "alpha_grad_rms": 0.0, "alpha_grad_p95": 0.0, "status": "WARN"}
+    if getattr(model, "zero_alpha", False):
+        return {"alpha_mean": 0.0, "alpha_std": 0.0, "alpha_grad_rms": 0.0, "alpha_grad_p95": 0.0, "status": "PASS"}
 
     n_pts = min(1024, len(sample_pts))
     idx = np.linspace(0, len(sample_pts) - 1, n_pts, dtype=int)
@@ -358,18 +360,11 @@ def check_cavity_bridging(
         }
 
     b_v = np.asarray(bone.vertices, dtype=np.float64)
-    ext = b_v.max(axis=0) - b_v.min(axis=0)
-    h_ax = 0 if ext[0] >= ext[1] else 1
-    h_min = float(b_v[:, h_ax].min())
-    lo, hi = h_min + 0.28 * float(ext[h_ax]), h_min + 0.78 * float(ext[h_ax])
-    z_min = float(b_v[:, 2].min())
-    z_ext = float(ext[2])
-    torso_mask = (b_v[:, h_ax] >= lo) & (b_v[:, h_ax] <= hi)
-    if z_ext > 1e-6:
-        upper_mask = torso_mask & (b_v[:, 2] >= z_min + 0.35 * z_ext)
-        torso_v = b_v[upper_mask] if np.sum(upper_mask) >= 8 else b_v[torso_mask]
-    else:
-        torso_v = b_v[torso_mask]
+    from src.model.geometry import compute_torso_core_mask
+
+    pts_src = np.asarray(b_pts, dtype=np.float32) if b_pts is not None else b_v.astype(np.float32)
+    t_mask = compute_torso_core_mask(torch.from_numpy(pts_src).unsqueeze(0)).squeeze(0).numpy()
+    torso_v = pts_src[t_mask].astype(np.float64)
     if len(torso_v) < 8:
         torso_v = b_v
 
@@ -741,7 +736,10 @@ def check_endoskeleton_containment(
     if len(endo_pts) > 2048:
         idx = np.linspace(0, len(endo_pts) - 1, 2048, dtype=int)
         endo_pts = endo_pts[idx]
-    contains = np.asarray(skin.contains(endo_pts), dtype=bool)
+    if skin.is_watertight:
+        contains = np.asarray(skin.contains(endo_pts), dtype=bool)
+    else:
+        contains = trimesh.proximity.signed_distance(skin, endo_pts) >= 0.0
     endo_rate = float(np.mean(contains))
 
     n_exp = int(np.sum(exp_mask))
@@ -751,7 +749,10 @@ def check_endoskeleton_containment(
         if len(exp_pts) > 1024:
             idx_e = np.linspace(0, len(exp_pts) - 1, 1024, dtype=int)
             exp_pts = exp_pts[idx_e]
-        exp_in = np.asarray(skin.contains(exp_pts), dtype=bool)
+        if skin.is_watertight:
+            exp_in = np.asarray(skin.contains(exp_pts), dtype=bool)
+        else:
+            exp_in = trimesh.proximity.signed_distance(skin, exp_pts) >= 0.0
         prot_rate = float(1.0 - np.mean(exp_in))
 
     status = _gate(
@@ -815,7 +816,7 @@ def run_qa_for_specimen(
         "air_gap_webbing": c10,
     }
 
-    if model is not None and ctx is not None and device is not None:
+    if model is not None and ctx is not None and device is not None and not getattr(model, "zero_alpha", False):
         s_pts = skin.sample(min(1024, max(256, len(skin.vertices))))
         checks["alpha_smoothness"] = check_alpha_smoothness(model, ctx, device, s_pts)
 

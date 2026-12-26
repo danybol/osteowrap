@@ -42,8 +42,13 @@ def co_register_meshes(
 def _decimate(mesh: trimesh.Trimesh, max_faces: int = 4500) -> trimesh.Trimesh:
     if len(mesh.faces) <= max_faces:
         return mesh
-    idx = np.linspace(0, len(mesh.faces) - 1, max_faces, dtype=int)
-    return trimesh.Trimesh(vertices=mesh.vertices, faces=mesh.faces[idx], process=False)
+    import fast_simplification
+
+    ratio = 1.0 - (max_faces / float(len(mesh.faces)))
+    v, f = fast_simplification.simplify(
+        mesh.vertices, mesh.faces, target_reduction=float(np.clip(ratio, 0.05, 0.96))
+    )
+    return trimesh.Trimesh(vertices=v, faces=f, process=True)
 
 
 def _plot_3d_panel(

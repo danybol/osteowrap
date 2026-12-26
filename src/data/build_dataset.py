@@ -37,7 +37,8 @@ def synthetic_crop_specimen(
     query_sdf: np.ndarray,
     rng: np.random.Generator | None = None,
     margin: float = 0.05,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, float]:
+    extra_query_arrays: dict[str, np.ndarray] | None = None,
+):
     """Synthetically slice a full-body specimen along its PCA primary axis into a regional crop (OST-034)."""
     rng = rng or np.random.default_rng()
     centered = bone_pts - bone_pts.mean(axis=0)
@@ -61,7 +62,7 @@ def synthetic_crop_specimen(
     b_mask = (proj_b >= lo) & (proj_b <= hi)
     q_mask = (proj_q >= lo) & (proj_q <= hi)
     if b_mask.sum() < 64 or q_mask.sum() < 64:
-        return (
+        base = (
             bone_pts,
             bone_nrm,
             query_pts,
@@ -70,6 +71,9 @@ def synthetic_crop_specimen(
             "full_body",
             1.0,
         )
+        if extra_query_arrays is not None:
+            return (*base, {k: v for k, v in extra_query_arrays.items()})
+        return base
 
     b_sub_pts = bone_pts[b_mask]
     b_sub_nrm = bone_nrm[b_mask]
@@ -91,7 +95,7 @@ def synthetic_crop_specimen(
 
     proj_q_out = q_out_pts @ pc1
     is_crop_bnd = (np.abs(proj_q_out - lo) <= margin) | (np.abs(proj_q_out - hi) <= margin)
-    return (
+    out = (
         b_out_pts.astype(np.float32),
         b_out_nrm.astype(np.float32),
         q_out_pts.astype(np.float32),
@@ -100,6 +104,10 @@ def synthetic_crop_specimen(
         region_choice,
         scan_scale_prior,
     )
+    if extra_query_arrays is not None:
+        sliced = {k: v[q_mask][sel_q] for k, v in extra_query_arrays.items()}
+        return (*out, sliced)
+    return out
 
 
 def normalize_pair(
@@ -296,8 +304,8 @@ def resolve_split_indices(
 
     if split_mode == "clade_holdout":
         for idx, spec_dir in enumerate(specimens):
-            clade = str(_read_specimen_meta(raw_dir, spec_dir.name).get("clade", "")).strip()
-            if clade in {"Aves", "Crocodylia"}:
+            clade = str(_read_specimen_meta(raw_dir, spec_dir.name).get("clade", "")).strip().lower()
+            if clade in {"aves", "crocodylia"}:
                 val_indices.add(idx)
     elif split_mode == "species_holdout":
         for idx, spec_dir in enumerate(specimens):
@@ -355,6 +363,7 @@ def main() -> None:
         help="OST-044 dual-split mode: clade_holdout (Aves+Crocodylia val) or species_holdout (production)",
     )
     parser.add_argument("--exclude-dehydrated", action="store_true", help="Exclude dehydrated scans (gt_mean_thick <= 0.038)")
+    parser.add_argument("--force", action="store_true", help="Regenerate cached .npz files even if they already exist")
     args = parser.parse_args()
 
     split_mode = "clade_holdout" if args.taxonomic_holdout else args.split_mode
@@ -389,7 +398,9 @@ def main() -> None:
     for idx, spec_dir in enumerate(specimens):
         split = "val" if idx in val_indices else "train"
         out_npz = dataset_dir / split / f"{spec_dir.name}.npz"
-        if out_npz.exists():
+        src_mtime = max((spec_dir / "bone.ply").stat().st_mtime, (spec_dir / "skin.ply").stat().st_mtime)
+        cache_valid = out_npz.exists() and (not args.force) and (out_npz.stat().st_mtime >= src_mtime)
+        if cache_valid:
             with np.load(out_npz) as existing:
                 is_deh = bool(existing["is_dehydrated"]) if "is_dehydrated" in existing else False
             if args.exclude_dehydrated and is_deh and split == "train":
@@ -405,7 +416,7 @@ def main() -> None:
         pres_state = str(meta.get("preservation_state", "unknown")).strip().lower()
         bone_mesh = trimesh.load(spec_dir / "bone.ply", force="mesh")
         skin_mesh = trimesh.load(spec_dir / "skin.ply", force="mesh")
-        b_norm, s_norm, _, radius = normalize_pair(bone_mesh, skin_mesh)
+        b_norm, s_norm, centroid, radius = normalize_pair(bone_mesh, skin_mesh)
         phys_scale = meta.get("physical_scale_m")
         if phys_scale is None and meta.get("spacing_mm"):
             phys_scale = float(2.0 * radius * 0.001)
@@ -420,6 +431,35 @@ def main() -> None:
             preservation_state=pres_state,
             physical_scale_m=float(phys_scale) if phys_scale is not None else None,
         )
+        raw_spec = raw_dir / spec_dir.name
+        if raw_spec.exists():
+            try:
+                from src.data.extract_envelopes import (
+                    downsample_volume,
+                    load_ct_volume,
+                    normalize_ct_intensity,
+                    sample_density_at_world_pts,
+                )
+
+                vol, spacing = load_ct_volume(raw_spec)
+                vol_ds, spacing_ds = downsample_volume(vol, spacing, max_dim=dcfg["max_volume_dim"])
+                norm_dens, _ = normalize_ct_intensity(vol_ds)
+                q_world = arrays["query_points"] * radius + centroid[None, :]
+                q_dens = sample_density_at_world_pts(norm_dens, spacing_ds, q_world)
+                arrays = sample_specimen_npz(
+                    b_norm,
+                    s_norm,
+                    n_bone=dcfg["bone_points"],
+                    n_query=dcfg["query_points"],
+                    rng=rng,
+                    body_region=body_region,
+                    scan_scale_prior=float(meta.get("scan_scale_prior", 1.0)),
+                    preservation_state=pres_state,
+                    physical_scale_m=float(phys_scale) if phys_scale is not None else None,
+                    query_density=q_dens,
+                )
+            except FileNotFoundError:
+                pass
         is_deh = bool(arrays["is_dehydrated"])
         if is_deh:
             manifest["dehydrated"].append(spec_dir.name)

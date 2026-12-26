@@ -354,8 +354,10 @@ def run_ost046_exposure_check(
                 p_exp = torch.sigmoid(aux["pred_exposed_logits"]).squeeze(0).cpu().numpy()
             p_den = aux["pred_density"].squeeze(0).cpu().numpy()
 
-        # Find anterior/protrusion center: min Y for smithsonian meshes (-Y forward)
-        ant_mask = b_pts[:, 1] <= np.quantile(b_pts[:, 1], 0.12)
+        # Find anterior/protrusion center along longest horizontal axis (-min end)
+        ext = b_pts.max(axis=0) - b_pts.min(axis=0)
+        h_ax = 0 if ext[0] >= ext[1] else 1
+        ant_mask = b_pts[:, h_ax] <= np.quantile(b_pts[:, h_ax], 0.12)
         zoom_center = b_pts[ant_mask].mean(axis=0)
         zoom_span = 0.35
 
@@ -526,21 +528,13 @@ def run_full_eval_suite(
 
     from src.data.traits import BODY_REGIONS, PRESERVATION_STATES, REGION_TO_ID
     from src.eval.qa_suite import format_qa_markdown, run_qa_for_specimen
-
-    from src.model.shell_sdf import CoarseToFineShellNet
+    from src.model.checkpoint import load_model_from_checkpoint
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    state = torch.load(ckpt_path, map_location=device)
-    model_kwargs = state.get("model_kwargs", {})
-    if state.get("arch") == "shell_sdf":
-        model: torch.nn.Module = CoarseToFineShellNet(**model_kwargs).to(device)
-    else:
-        model = HybridHullEikonalSDF(**model_kwargs).to(device)
-    model.load_state_dict(state["model_state_dict"])
+    model, _, _ = load_model_from_checkpoint(ckpt_path, device)
     if smin_fallback and hasattr(model, "smin_fallback"):
         model.smin_fallback = True
         model.smin_k = float(smin_k)
-    model.eval()
 
     exposure_model: StandaloneBoneExposureNet | None = None
     if exposure_ckpt_path is not None:
@@ -549,6 +543,12 @@ def run_full_eval_suite(
         exposure_model = StandaloneBoneExposureNet(**exp_kwargs).to(device)
         exposure_model.load_state_dict(exp_state["model_state_dict"])
         exposure_model.eval()
+
+    sem_tagger = None
+    if getattr(model, "use_semantic_exposure", False) and exposure_model is None:
+        from src.model.semantic_exposure import MultiViewSemanticExposureTagger
+
+        sem_tagger = MultiViewSemanticExposureTagger(device=str(device))
 
     target_specs = [
         {
@@ -630,11 +630,8 @@ def run_full_eval_suite(
         trait_ids = torch.tensor([encode_traits(spec["traits"])], dtype=torch.long, device=device)
 
         sem_p_exp_t = None
-        if getattr(model, "use_semantic_exposure", False) and exposure_model is None:
-            from src.model.semantic_exposure import MultiViewSemanticExposureTagger
-
-            tagger = MultiViewSemanticExposureTagger(device=str(device))
-            sem_out = tagger.tag_points(b_pts, normals=b_nrm)
+        if sem_tagger is not None:
+            sem_out = sem_tagger.tag_points(b_pts, normals=b_nrm)
             sem_p_exp_t = torch.from_numpy(sem_out["p_exposed"]).unsqueeze(0).to(device)
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
@@ -762,6 +759,8 @@ def main() -> None:
     parser.add_argument("--smooth-sdf-sigma", type=float, default=0.0)
     parser.add_argument("--taubin-iters", type=int, default=0)
     parser.add_argument("--bone-sampling", choices=["uniform", "curvature"], default="uniform")
+    parser.add_argument("--smin-fallback", action="store_true")
+    parser.add_argument("--smin-k", type=float, default=0.08)
     args = parser.parse_args()
     run_full_eval_suite(
         ckpt_path=args.ckpt,
@@ -774,6 +773,8 @@ def main() -> None:
         taubin_iters=args.taubin_iters,
         bone_sampling=args.bone_sampling,
         exposure_ckpt_path=args.exposure_ckpt,
+        smin_fallback=args.smin_fallback,
+        smin_k=args.smin_k,
     )
 
 

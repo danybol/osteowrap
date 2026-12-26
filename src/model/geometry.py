@@ -283,69 +283,75 @@ def precompute_bridged_volume_rms(
     b, n, _ = bone_xyz_rms.shape
     device = bone_xyz_rms.device
     dtype = bone_xyz_rms.dtype
-    req_ext = float(bone_xyz_rms.abs().max().detach().item()) + 0.45
-    extent = max(float(extent), req_ext)
-    step_sz = (2.0 * extent) / (grid_res - 1)
     eff_close_radius = max(close_radius, 0.42) if torso_only else close_radius
-    if close_iters is None:
-        close_iters = max(2, int(round(eff_close_radius / step_sz)))
 
     torso_mask = compute_torso_core_mask(bone_xyz_rms, region_ids=region_ids) if torso_only else None
     torso_obbs: list[Any] = []
+    extents: list[float] = []
+    occ_smooth_list: list[torch.Tensor] = []
+    surf_pts_list: list[torch.Tensor | None] = []
 
-    occ = torch.zeros((b, 1, grid_res, grid_res, grid_res), device=device, dtype=dtype)
     for i in range(b):
+        req_ext_i = float(bone_xyz_rms[i].abs().max().detach().item()) + 0.45
+        ext_i = max(float(extent), req_ext_i)
+        extents.append(ext_i)
+        step_sz_i = (2.0 * ext_i) / (grid_res - 1)
+        c_iters_i = max(2, int(round(eff_close_radius / step_sz_i))) if close_iters is None else int(close_iters)
+
         if torso_mask is not None:
             pts_i = bone_xyz_rms[i, torso_mask[i]]
             if pts_i.shape[0] < 16:
                 torso_obbs.append(None)
+                occ_smooth_list.append(torch.zeros((1, 1, grid_res, grid_res, grid_res), device=device, dtype=dtype))
+                surf_pts_list.append(None)
                 continue
             torso_obbs.append(_compute_torso_obb(pts_i))
         else:
             pts_i = bone_xyz_rms[i]
             torso_obbs.append(None)
 
-        coords = ((pts_i + extent) / (2.0 * extent) * (grid_res - 1)).long().clamp(0, grid_res - 1)
-        occ[i, 0, coords[:, 0], coords[:, 1], coords[:, 2]] = 1.0
+        occ_i = torch.zeros((1, 1, grid_res, grid_res, grid_res), device=device, dtype=dtype)
+        coords = ((pts_i + ext_i) / (2.0 * ext_i) * (grid_res - 1)).long().clamp(0, grid_res - 1)
+        occ_i[0, 0, coords[:, 0], coords[:, 1], coords[:, 2]] = 1.0
 
-    # OST-058: Isotropic 3D spherical morphological closing: dilate -> flood-fill -> erode
-    r_vox = max(1, int(close_iters))
-    ax = torch.arange(-r_vox, r_vox + 1, device=device, dtype=dtype)
-    gx, gy, gz = torch.meshgrid(ax, ax, ax, indexing="ij")
-    sphere = ((gx**2 + gy**2 + gz**2) <= (r_vox + 0.25) ** 2).to(dtype).view(1, 1, 2 * r_vox + 1, 2 * r_vox + 1, 2 * r_vox + 1)
-    sphere_sum = float(sphere.sum().item())
+        # OST-058: Isotropic 3D spherical morphological closing: dilate -> flood-fill -> erode
+        r_vox = max(1, c_iters_i)
+        ax = torch.arange(-r_vox, r_vox + 1, device=device, dtype=dtype)
+        gx, gy, gz = torch.meshgrid(ax, ax, ax, indexing="ij")
+        sphere = ((gx**2 + gy**2 + gz**2) <= (r_vox + 0.25) ** 2).to(dtype).view(1, 1, 2 * r_vox + 1, 2 * r_vox + 1, 2 * r_vox + 1)
+        sphere_sum = float(sphere.sum().item())
 
-    occ = (F.conv3d(occ, sphere, padding=r_vox) > 0.5).to(dtype)
-    if flood_fill:
-        if torso_only:
-            in_x = occ.cummax(dim=2).values * occ.flip(2).cummax(dim=2).values.flip(2)
-            in_y = occ.cummax(dim=3).values * occ.flip(3).cummax(dim=3).values.flip(3)
-            in_z = occ.cummax(dim=4).values * occ.flip(4).cummax(dim=4).values.flip(4)
-            occ = torch.maximum(occ, ((in_x + in_y + in_z) >= 2.0).to(dtype))
-        occ = _flood_fill_interior_holes(occ)
-    occ = (F.conv3d(occ, sphere, padding=r_vox) >= (sphere_sum - 0.5)).to(dtype)
+        occ_i = (F.conv3d(occ_i, sphere, padding=r_vox) > 0.5).to(dtype)
+        if flood_fill:
+            if torso_only:
+                in_x = occ_i.cummax(dim=2).values * occ_i.flip(2).cummax(dim=2).values.flip(2)
+                in_y = occ_i.cummax(dim=3).values * occ_i.flip(3).cummax(dim=3).values.flip(3)
+                in_z = occ_i.cummax(dim=4).values * occ_i.flip(4).cummax(dim=4).values.flip(4)
+                occ_i = torch.maximum(occ_i, ((in_x + in_y + in_z) >= 2.0).to(dtype))
+            occ_i = _flood_fill_interior_holes(occ_i)
+        occ_i = (F.conv3d(occ_i, sphere, padding=r_vox) >= (sphere_sum - 0.5)).to(dtype)
 
-    eroded = -F.max_pool3d(-occ, kernel_size=3, stride=1, padding=1)
-    boundary = (occ > 0.5) & (eroded < 0.5)
-    occ_smooth = F.avg_pool3d(occ, kernel_size=3, stride=1, padding=1)
+        eroded_i = -F.max_pool3d(-occ_i, kernel_size=3, stride=1, padding=1)
+        boundary_i = (occ_i > 0.5) & (eroded_i < 0.5)
+        occ_smooth_list.append(F.avg_pool3d(occ_i, kernel_size=3, stride=1, padding=1))
 
-    surf_pts_list: list[torch.Tensor | None] = []
-    for i in range(b):
-        nz = torch.nonzero(boundary[i, 0], as_tuple=False)
+        nz = torch.nonzero(boundary_i[0, 0], as_tuple=False)
         if nz.shape[0] == 0:
             surf_pts_list.append(None)
         else:
             if nz.shape[0] > 6144:
                 perm = torch.randperm(nz.shape[0], device=device)[:6144]
                 nz = nz[perm]
-            surf_pts_list.append((nz.to(dtype) * step_sz) - extent)
+            surf_pts_list.append((nz.to(dtype) * step_sz_i) - ext_i)
 
+    occ_smooth = torch.cat(occ_smooth_list, dim=0)
     return {
         "occ_smooth": occ_smooth,
         "surf_pts_list": surf_pts_list,
         "torso_obbs": torso_obbs,
         "torso_only": torso_only,
-        "extent": extent,
+        "extent": max(extents),
+        "extents": extents,
     }
 
 
@@ -381,15 +387,14 @@ def compute_bridged_sdf_rms(
     surf_pts_list = precomputed["surf_pts_list"]
     torso_obbs = precomputed.get("torso_obbs", [None] * b)
     is_torso_only = bool(precomputed.get("torso_only", torso_only))
-    ext_val = float(precomputed["extent"])
-
-    # Sample query occupancy via trilinear grid_sample (grid_sample expects (z, y, x) order)
-    q_grid = (query_xyz_rms / ext_val).clamp(-1.0, 1.0)[..., [2, 1, 0]].view(b, 1, 1, -1, 3)
-    q_occ = F.grid_sample(occ_smooth, q_grid, mode="bilinear", padding_mode="zeros", align_corners=True).view(b, -1)
+    extents = precomputed.get("extents") or [float(precomputed["extent"])] * b
 
     out_dists = []
     tau = 0.025
     for i in range(b):
+        ext_val = float(extents[i])
+        q_grid_i = (query_xyz_rms[i : i + 1] / ext_val).clamp(-1.0, 1.0)[..., [2, 1, 0]].view(1, 1, 1, -1, 3)
+        q_occ_i = F.grid_sample(occ_smooth[i : i + 1], q_grid_i, mode="bilinear", padding_mode="zeros", align_corners=True).view(-1)
         surf_pts = surf_pts_list[i]
         t_obb = torso_obbs[i]
         if surf_pts is None:
@@ -398,7 +403,7 @@ def compute_bridged_sdf_rms(
         else:
             dists = _safe_cdist(query_xyz_rms[i], surf_pts)
             d = -tau * torch.logsumexp(-dists / tau, dim=-1)
-            signed_d = torch.tanh((0.5 - q_occ[i]) * 6.0) * d
+            signed_d = torch.tanh((0.5 - q_occ_i) * 6.0) * d
             if is_torso_only:
                 d_b = -tau * torch.logsumexp(-_safe_cdist(query_xyz_rms[i], bone_xyz_rms[i]) / tau, dim=-1)
                 w_torso = compute_torso_obb_weight(query_xyz_rms[i], t_obb)

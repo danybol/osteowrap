@@ -14,26 +14,32 @@ data:
   qc_dir: "data/qc"
   dataset_dir: "data/dataset"
   skipped_log: "data/skipped.json"
-  target_specimens: 25
+  target_specimens: 89
   min_specimens: 10
   max_volume_dim: 512
-  bone_points: 4096
+  bone_points: 8192
   query_points: 16384
   target_faces: 30000
   val_fraction: 0.2
   seed: 42
 
 model:
-  latent_dim: 128
-  local_k: 16
-  hidden_dim: 256
+  arch: "hybrid_sdf"
+  num_tokens: 1024
+  anchor_sampling: "stratified"
+  num_freqs: 6
+  query_mode: "two_stage_knn"
+  local_knn_k: 24
+  zero_alpha: true
+  smin_fallback: true
+  smin_k: 0.08
   sdf_clamp: 0.2
   loss_type: "smooth_l1"
 
 training:
   batch_size: 4
-  lr: 1.0e-3
-  epochs: 100
+  lr: 2.0e-4
+  epochs: 60
   hf_flavor: "a10g-small"
-  hf_timeout: "30m"
+  hf_timeout: "45m"
   hf_repo_id: "Danybol2/osteowrap-mvp"

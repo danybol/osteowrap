@@ -75,6 +75,14 @@ def load_ct_volume(
             vol = np.stack(slices, axis=0)
         if vol.ndim == 4:
             vol = vol[..., 0]
+        meta_p = specimen_dir / "metadata.json"
+        if meta_p.exists():
+            try:
+                sp_meta = json.loads(meta_p.read_text()).get("spacing_mm")
+                if isinstance(sp_meta, (list, tuple)) and len(sp_meta) == 3:
+                    return vol, (float(sp_meta[0]) * z_stride, float(sp_meta[1]), float(sp_meta[2]))
+            except Exception:
+                pass
         return vol, (float(z_stride), 1.0, 1.0)
 
     dcm_files = sorted(
@@ -109,10 +117,23 @@ def load_ct_volume(
         if groups:
             datasets = groups[max(groups, key=lambda k: len(groups[k]))]
 
+            def _slice_normal(d: Any) -> np.ndarray:
+                iop = getattr(d, "ImageOrientationPatient", None)
+                if iop is not None and len(iop) >= 6:
+                    r_vec = np.array([float(iop[0]), float(iop[1]), float(iop[2])], dtype=np.float64)
+                    c_vec = np.array([float(iop[3]), float(iop[4]), float(iop[5])], dtype=np.float64)
+                    n_vec = np.cross(r_vec, c_vec)
+                    norm = float(np.linalg.norm(n_vec))
+                    if norm > 1e-6:
+                        return n_vec / norm
+                return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+            slice_norm = _slice_normal(datasets[0])
+
             def _z_pos(d: Any) -> float | None:
                 ipp = getattr(d, "ImagePositionPatient", None)
                 if ipp is not None and len(ipp) >= 3:
-                    return float(ipp[2])
+                    return float(np.dot(np.array([float(ipp[0]), float(ipp[1]), float(ipp[2])]), slice_norm))
                 return None
 
             if all(_z_pos(d) is not None for d in datasets):
@@ -153,6 +174,8 @@ def downsample_volume(
     if cur_max <= max_dim:
         return vol, spacing
     stride = max(1, int(np.ceil(cur_max / float(max_dim))))
+    if stride > 1:
+        vol = ndimage.gaussian_filter(vol.astype(np.float32), sigma=0.5 * stride)
     vol_ds = vol[::stride, ::stride, ::stride]
     new_spacing = tuple(s * stride for s in spacing)
     return vol_ds, new_spacing  # type: ignore[return-value]

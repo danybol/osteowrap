@@ -91,9 +91,16 @@ class Phase19Dataset(Dataset):
 
         # OST-034: Synthetic cropping augmentation on full-body scans
         if self.augment and region_id == REGION_TO_ID["full_body"] and random.random() < self.crop_prob:
-            b_pts, b_nrm, q_pts, q_sdf, is_crop_bnd, region_name, scale_prior = synthetic_crop_specimen(
-                b_pts, b_nrm, q_pts, q_sdf
+            b_pts, b_nrm, q_pts, q_sdf, is_crop_bnd, region_name, scale_prior, sliced_extras = synthetic_crop_specimen(
+                b_pts,
+                b_nrm,
+                q_pts,
+                q_sdf,
+                extra_query_arrays={"q_exposed": q_exposed, "q_density": q_density, "q_material": q_material},
             )
+            q_exposed = sliced_extras["q_exposed"]
+            q_density = sliced_extras["q_density"]
+            q_material = sliced_extras["q_material"]
             region_id = REGION_TO_ID.get(region_name, 0)
             has_density_gt = False
 
@@ -300,7 +307,7 @@ def train_cvae_sdf(
                         idx_list.append(torch.randperm(n_q)[:n_sub])
                 idx_b = torch.stack(idx_list, dim=0)
             else:
-                idx_b = torch.randperm(n_q)[:n_sub].unsqueeze(0).expand(b_sz, n_sub)
+                idx_b = torch.stack([torch.randperm(n_q)[:n_sub] for _ in range(b_sz)], dim=0)
             b_range_q = torch.arange(b_sz)[:, None]
             q_sub = q_pts[b_range_q, idx_b].to(device).requires_grad_(True)
             sdf_sub = q_sdf[b_range_q, idx_b].to(device)
@@ -434,6 +441,7 @@ def train_cvae_sdf(
                 loss = loss + exp_loss_w * l_exp
 
             if not torch.isfinite(loss):
+                print(f"[warn] Non-finite loss at epoch={epoch} step={step}: {float(loss.item())}; skipping batch")
                 opt.zero_grad()
                 continue
             loss.backward()
@@ -451,7 +459,7 @@ def train_cvae_sdf(
             model.set_pe_progress(1.0)
         val_loss = 0.0
         with torch.no_grad():
-            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
+            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, is_crop_bnd, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
                 val_kwargs = dict(
                     clade_ids=clade_id.to(device),
                     trait_ids=trait_id.to(device),
@@ -464,7 +472,8 @@ def train_cvae_sdf(
                     val_kwargs["log_physical_scale"] = log_phys_scale.to(device)
                     val_kwargs["has_physical_scale"] = has_phys_scale.to(device)
                 pred = model(bone_in.to(device), q_pts.to(device), **val_kwargs)
-                val_loss += float(clamped_sdf_loss(pred, q_sdf.to(device)).item())
+                val_mask = (~is_crop_bnd).to(device)
+                val_loss += float(clamped_sdf_loss(pred, q_sdf.to(device), loss_mask=val_mask).item())
         val_loss /= max(1, len(val_loader))
         if val_loss < best_val:
             best_val = val_loss
@@ -476,13 +485,9 @@ def train_cvae_sdf(
     if best_state is not None:
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
 
-    # Eval Val Chamfer
+    # Eval Val Chamfer on bbox-centered grid to avoid clipping elongated specimens
     model.eval()
-    grid_res = 40
-    g = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
-    grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
-    step_sz = (g[-1] - g[0]) / (grid_res - 1)
+    grid_res = 48
     cds = []
     with torch.no_grad():
         for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
@@ -490,6 +495,15 @@ def train_cvae_sdf(
             if gt_mask.sum() < 50:
                 continue
             gt_surf = q_pts.squeeze(0)[gt_mask].to(device)
+            b_xyz_np = bone_in.squeeze(0)[..., :3].cpu().numpy()
+            b_center = 0.5 * (b_xyz_np.min(axis=0) + b_xyz_np.max(axis=0))
+            half_span = float((b_xyz_np.max(axis=0) - b_xyz_np.min(axis=0)).max()) * 0.5 + 0.45
+            gx = np.linspace(b_center[0] - half_span, b_center[0] + half_span, grid_res, dtype=np.float32)
+            gy = np.linspace(b_center[1] - half_span, b_center[1] + half_span, grid_res, dtype=np.float32)
+            gz = np.linspace(b_center[2] - half_span, b_center[2] + half_span, grid_res, dtype=np.float32)
+            xx, yy, zz = np.meshgrid(gx, gy, gz, indexing="ij")
+            grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+            step_sz = (2.0 * half_span) / (grid_res - 1)
             enc_kwargs = dict(
                 clade_ids=clade_id.to(device),
                 trait_ids=trait_id.to(device),
@@ -509,7 +523,9 @@ def train_cvae_sdf(
             m_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
             if m_grid.min() < 0.0 < m_grid.max():
                 mv, _, _, _ = marching_cubes(m_grid, level=0.0)
-                mv_t = torch.from_numpy((mv * step_sz + g[0]).astype(np.float32)).to(device)
+                mv_t = torch.from_numpy((mv * step_sz + np.array([gx[0], gy[0], gz[0]], dtype=np.float32)).astype(np.float32)).to(device)
+                if len(mv_t) > 4096:
+                    mv_t = mv_t[torch.randperm(len(mv_t), device=device)[:4096]]
                 cds.append(float(chamfer_distance(mv_t.unsqueeze(0), gt_surf.unsqueeze(0)).item()))
     if cds:
         print(f"Val Chamfer Distance ({arch_label}) = {np.mean(cds):.5f} (n={len(cds)})")

@@ -9,15 +9,16 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from skimage.measure import marching_cubes
 import torch
 import trimesh
 
-from src.data.traits import TRAIT_KEYS, encode_traits
-from src.model.cvae_sdf import CVAEEikonalSDF
-from src.model.hybrid_sdf import HybridHullEikonalSDF
-from src.model.network import OsteoWrapNet
-from src.model.transformer import CLADE_TO_ID, CrossAttentionSDFTransformer
+from src.data.traits import PRESERVATION_STATES, REGION_TO_ID, TRAIT_KEYS, encode_traits
+from src.model.checkpoint import (
+    build_bbox_padded_grid,
+    extract_mesh_from_sdf_grid,
+    load_model_from_checkpoint,
+)
+from src.model.transformer import CLADE_TO_ID
 
 
 def render_side_by_side(
@@ -54,10 +55,14 @@ def infer_mesh(
     ckpt_path: Path,
     out_ply: Path,
     out_png: Path,
-    grid_res: int = 144,
-    arch: str = "transformer",
+    grid_res: int = 160,
+    arch: str = "hybrid_sdf",
     clade: str = "unknown",
     traits: dict[str, str] | None = None,
+    smooth_sdf_sigma: float = 0.35,
+    taubin_iters: int = 4,
+    smin_fallback: bool = False,
+    smin_k: float = 0.08,
 ) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bone_mesh = trimesh.load(mesh_path, force="mesh")
@@ -73,63 +78,46 @@ def infer_mesh(
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
     clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
     trait_ids = torch.tensor([encode_traits(traits)], dtype=torch.long, device=device)
+    reg_id = torch.tensor([REGION_TO_ID["full_body"]], dtype=torch.long, device=device)
+    pres_id = torch.tensor([PRESERVATION_STATES.index("fresh_live")], dtype=torch.long, device=device)
 
-    if arch == "transformer":
-        model: torch.nn.Module = CrossAttentionSDFTransformer().to(device)
-    elif arch == "cvae_sdf":
-        model = CVAEEikonalSDF().to(device)
-    elif arch == "hybrid_sdf":
-        model = HybridHullEikonalSDF().to(device)
-    else:
-        model = OsteoWrapNet().to(device)
-    state = torch.load(ckpt_path, map_location=device)
-    model.load_state_dict(state["model_state_dict"])
-    model.eval()
+    model, resolved_arch, _ = load_model_from_checkpoint(ckpt_path, device, arch=arch)
+    if smin_fallback and hasattr(model, "smin_fallback"):
+        model.smin_fallback = True
+        model.smin_k = float(smin_k)
 
-    b_center = 0.5 * (b_norm.bounds[0] + b_norm.bounds[1])
-    half_span = float((b_norm.bounds[1] - b_norm.bounds[0]).max()) * 0.5 + 0.45
-    gx = np.linspace(b_center[0] - half_span, b_center[0] + half_span, grid_res, dtype=np.float32)
-    gy = np.linspace(b_center[1] - half_span, b_center[1] + half_span, grid_res, dtype=np.float32)
-    gz = np.linspace(b_center[2] - half_span, b_center[2] + half_span, grid_res, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(gx, gy, gz, indexing="ij")
-    pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+    pts, g_min, step = build_bbox_padded_grid(b_norm.vertices, grid_res=grid_res, pad=0.45)
 
     preds = []
     with torch.no_grad():
-        if arch in ("cvae_sdf", "hybrid_sdf"):
-            ctx = model.encode_context(bone_in, clade_ids=clade_id, trait_ids=trait_ids, sample_z=False)
-        for i in range(0, len(pts), 4096):
-            chunk = torch.from_numpy(pts[i : i + 4096]).unsqueeze(0).to(device)
-            if arch in ("cvae_sdf", "hybrid_sdf"):
+        if resolved_arch in ("cvae_sdf", "hybrid_sdf", "shell_sdf"):
+            enc_kw: dict[str, torch.Tensor | bool] = {"clade_ids": clade_id, "trait_ids": trait_ids, "sample_z": False}
+            if resolved_arch in ("hybrid_sdf", "shell_sdf"):
+                enc_kw["body_region_ids"] = reg_id
+                enc_kw["preservation_state_ids"] = pres_id
+            ctx = model.encode_context(bone_in, **enc_kw)
+        for i in range(0, len(pts), 8192):
+            chunk = torch.from_numpy(pts[i : i + 8192]).unsqueeze(0).to(device)
+            if resolved_arch in ("cvae_sdf", "hybrid_sdf", "shell_sdf"):
                 preds.append(model.decode_queries(ctx, chunk).squeeze(0).cpu().numpy())
-            elif arch == "transformer":
+            elif resolved_arch == "transformer":
                 preds.append(model(bone_in, chunk, clade_ids=clade_id, trait_ids=trait_ids).squeeze(0).cpu().numpy())
             else:
                 preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
-    from scipy.ndimage import binary_fill_holes, gaussian_filter
-    sdf_grid = gaussian_filter(sdf_grid, sigma=0.75)
-    inside = sdf_grid <= 0.0
-    hollow_air = binary_fill_holes(inside) & (~inside)
-    if np.any(hollow_air):
-        sdf_grid = np.where(hollow_air, -np.maximum(np.abs(sdf_grid), 0.01), sdf_grid)
-
-    if not (sdf_grid.min() < 0.0 < sdf_grid.max()):
+    env_mesh = extract_mesh_from_sdf_grid(
+        sdf_grid,
+        grid_min=g_min,
+        step=step,
+        smooth_sdf_sigma=smooth_sdf_sigma,
+        taubin_iters=taubin_iters,
+        prune_islands=True,
+    )
+    if env_mesh is None:
         raise RuntimeError(
             f"Predicted SDF grid does not cross 0.0 (range [{sdf_grid.min():.4f}, {sdf_grid.max():.4f}])."
         )
-    pad_val = float(max(sdf_grid.max(), 0.05))
-    sdf_padded = np.pad(sdf_grid, 1, mode="constant", constant_values=pad_val)
-    verts, faces, _, _ = marching_cubes(sdf_padded, level=0.0)
-    step = (2.0 * half_span) / (grid_res - 1)
-    verts_norm = (verts - 1.0) * step + np.array([gx[0], gy[0], gz[0]], dtype=np.float32)
-    verts_world = verts_norm * radius + centroid
-
-    env_mesh = trimesh.Trimesh(vertices=verts_world, faces=faces, process=True)
-    comps = env_mesh.split(only_watertight=False)
-    if len(comps) > 1:
-        vols = [float(abs(c.volume)) if c.is_watertight else float(abs(c.area) * 1e-3) for c in comps]
-        env_mesh = comps[int(np.argmax(vols))]
+    env_mesh.vertices = env_mesh.vertices * radius + centroid
     out_ply.parent.mkdir(parents=True, exist_ok=True)
     env_mesh.export(out_ply)
     trait_desc = ", ".join(f"{k}={v}" for k, v in (traits or {}).items() if v != "unknown")
@@ -142,8 +130,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mesh", required=True)
     parser.add_argument("--ckpt", required=True)
-    parser.add_argument("--arch", choices=["pointnet", "transformer", "cvae_sdf", "hybrid_sdf"], default="hybrid_sdf")
-    parser.add_argument("--clade", default="unknown", help="Clade prior: unknown, aves, crocodylia, squamata, amphibia")
+    parser.add_argument("--arch", choices=["pointnet", "transformer", "cvae_sdf", "hybrid_sdf", "shell_sdf"], default="hybrid_sdf")
+    parser.add_argument("--clade", default="unknown", help="Clade prior: unknown, aves, crocodylia, squamata, amphibia, mammalia, testudines")
     parser.add_argument("--habitat", default="unknown")
     parser.add_argument("--climate", default="unknown")
     parser.add_argument("--diet", default="unknown")
@@ -152,7 +140,11 @@ def main() -> None:
     parser.add_argument("--traits-preset", choices=["none", "triceratops"], default="none")
     parser.add_argument("--out-ply", default="outputs/dino_envelope.ply")
     parser.add_argument("--out-png", default="outputs/dino_side_by_side.png")
-    parser.add_argument("--grid-res", type=int, default=144)
+    parser.add_argument("--grid-res", type=int, default=160)
+    parser.add_argument("--smooth-sdf-sigma", type=float, default=0.35)
+    parser.add_argument("--taubin-iters", type=int, default=4)
+    parser.add_argument("--smin-fallback", action="store_true")
+    parser.add_argument("--smin-k", type=float, default=0.08)
     args = parser.parse_args()
     traits = {k: "unknown" for k in TRAIT_KEYS}
     if args.traits_preset == "triceratops":
@@ -181,6 +173,10 @@ def main() -> None:
         args.arch,
         args.clade,
         traits=traits,
+        smooth_sdf_sigma=args.smooth_sdf_sigma,
+        taubin_iters=args.taubin_iters,
+        smin_fallback=args.smin_fallback,
+        smin_k=args.smin_k,
     )
 
 

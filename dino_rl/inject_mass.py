@@ -14,8 +14,13 @@ import torch
 import trimesh
 from trimesh import smoothing
 
-from src.data.traits import GENUS_TRAIT_PRIORS, encode_traits
-from src.model.transformer import CLADE_TO_ID, CrossAttentionSDFTransformer
+from src.data.traits import GENUS_TRAIT_PRIORS, PRESERVATION_STATES, REGION_TO_ID, encode_traits
+from src.model.checkpoint import (
+    build_bbox_padded_grid,
+    extract_mesh_from_sdf_grid,
+    load_model_from_checkpoint,
+)
+from src.model.transformer import CLADE_TO_ID
 from src.visualize import export_glb
 
 
@@ -41,20 +46,17 @@ def _regularize_inertia_diag(I_mat: np.ndarray, mass: float, min_radius: float =
     return I_reg, eigvals
 
 
-def compute_standing_envelope_and_inertia(
-    rig_dir: Path,
+def run_sdf_grid_prediction(
+    bone_mesh: trimesh.Trimesh,
     ckpt_path: Path,
-    out_glb: Path,
-    grid_res: int = 64,
-    clade: str = "crocodylia",
-    density: float = DEFAULT_DENSITY_KG_M3,
-) -> dict[str, Any]:
-    """Run osteowrap on standing skeleton, slice envelope per segment, and compute mass/inertia."""
-    meta_path = rig_dir / "rig_metadata.json"
-    meta = json.loads(meta_path.read_text())
-    skel_path = Path(meta["standing_skeleton_ply"])
-    bone_mesh = trimesh.load(skel_path, force="mesh")
-
+    clade: str,
+    traits: dict[str, str],
+    grid_res: int = 96,
+    smooth_sdf_sigma: float = 0.35,
+    taubin_iters: int = 4,
+    smin_fallback: bool = True,
+) -> tuple[trimesh.Trimesh, np.ndarray, np.ndarray, float]:
+    """Predict standing envelope mesh and world-space interior points using unified checkpoint loading."""
     centroid = bone_mesh.vertices.mean(axis=0)
     radius = float(np.linalg.norm(bone_mesh.vertices - centroid, axis=1).max())
     if radius < 1e-6:
@@ -62,52 +64,68 @@ def compute_standing_envelope_and_inertia(
 
     b_norm = bone_mesh.copy()
     b_norm.vertices = (bone_mesh.vertices - centroid) / radius
-    b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 4096)
+    b_pts, b_fidx = trimesh.sample.sample_surface(b_norm, 8192)
     b_nrm = np.nan_to_num(b_norm.face_normals[b_fidx], nan=0.0)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     bone_in = torch.from_numpy(np.concatenate([b_pts, b_nrm], axis=-1).astype(np.float32)).unsqueeze(0).to(device)
     clade_id = torch.tensor([CLADE_TO_ID.get(clade.lower(), 0)], dtype=torch.long, device=device)
-    trait_ids = torch.tensor([encode_traits(GENUS_TRAIT_PRIORS["triceratops"])], dtype=torch.long, device=device)
+    trait_ids = torch.tensor([encode_traits(traits)], dtype=torch.long, device=device)
+    reg_id = torch.tensor([REGION_TO_ID["full_body"]], dtype=torch.long, device=device)
+    pres_id = torch.tensor([PRESERVATION_STATES.index("fresh_live")], dtype=torch.long, device=device)
 
-    model = CrossAttentionSDFTransformer().to(device)
-    state = torch.load(ckpt_path, map_location=device)
-    model.load_state_dict(state["model_state_dict"])
-    model.eval()
+    model, resolved_arch, _ = load_model_from_checkpoint(ckpt_path, device)
+    if smin_fallback and hasattr(model, "smin_fallback"):
+        model.smin_fallback = True
 
-    grid = np.linspace(-1.55, 1.55, grid_res, dtype=np.float32)
-    xx, yy, zz = np.meshgrid(grid, grid, grid, indexing="ij")
-    pts_norm = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
-
+    pts_norm, g_min, step = build_bbox_padded_grid(b_norm.vertices, grid_res=grid_res, pad=0.45)
     preds = []
     with torch.no_grad():
+        if resolved_arch in ("cvae_sdf", "hybrid_sdf", "shell_sdf"):
+            enc_kw: dict[str, Any] = {"clade_ids": clade_id, "trait_ids": trait_ids, "sample_z": False}
+            if resolved_arch in ("hybrid_sdf", "shell_sdf"):
+                enc_kw["body_region_ids"] = reg_id
+                enc_kw["preservation_state_ids"] = pres_id
+            ctx = model.encode_context(bone_in, **enc_kw)
         for i in range(0, len(pts_norm), 8192):
             chunk = torch.from_numpy(pts_norm[i : i + 8192]).unsqueeze(0).to(device)
-            preds.append(model(bone_in, chunk, clade_ids=clade_id, trait_ids=trait_ids).squeeze(0).cpu().numpy())
+            if resolved_arch in ("cvae_sdf", "hybrid_sdf", "shell_sdf"):
+                preds.append(model.decode_queries(ctx, chunk).squeeze(0).cpu().numpy())
+            elif resolved_arch == "transformer":
+                preds.append(model(bone_in, chunk, clade_ids=clade_id, trait_ids=trait_ids).squeeze(0).cpu().numpy())
+            else:
+                preds.append(model(bone_in, chunk).squeeze(0).cpu().numpy())
     sdf_grid = np.concatenate(preds, axis=0).reshape(grid_res, grid_res, grid_res)
 
-    if not (sdf_grid.min() < 0.0 < sdf_grid.max()):
+    env_mesh = extract_mesh_from_sdf_grid(
+        sdf_grid,
+        grid_min=g_min,
+        step=step,
+        smooth_sdf_sigma=smooth_sdf_sigma,
+        taubin_iters=taubin_iters,
+        prune_islands=True,
+    )
+    if env_mesh is None:
         raise RuntimeError(f"Predicted SDF did not cross 0.0 (range [{sdf_grid.min():.4f}, {sdf_grid.max():.4f}])")
+    env_mesh.vertices = env_mesh.vertices * radius + centroid
 
-    # Extract and smooth standing envelope mesh
-    verts, faces, _, _ = marching_cubes(sdf_grid, level=0.0)
-    step = float((grid[-1] - grid[0]) / (grid_res - 1))
-    verts_world = (verts * step + float(grid[0])) * radius + centroid
-    env_mesh = trimesh.Trimesh(vertices=verts_world, faces=faces, process=True)
-    smoothing.filter_taubin(env_mesh, lamb=0.5, nu=-0.53, iterations=8)
-
-    env_ply = rig_dir / "triceratops_standing_envelope.ply"
-    env_mesh.export(env_ply)
-    export_glb(bone_mesh, env_mesh, out_glb)
-    print(f"Exported standing envelope -> {env_ply}")
-    print(f"Exported standing GLB -> {out_glb}")
-
-    # Slice interior voxels (sdf < 0) across the 18 rigid segments via nearest-segment surface KDTree
     inside_mask = sdf_grid.reshape(-1) < 0.0
     inside_pts_world = pts_norm[inside_mask] * radius + centroid
     voxel_size = step * radius
-    voxel_vol = voxel_size ** 3
+    return env_mesh, sdf_grid, inside_pts_world, voxel_size
 
+
+def compute_segment_inertia_from_voxels(
+    rig_dir: Path,
+    meta: dict[str, Any],
+    inside_pts_world: np.ndarray,
+    voxel_size: float,
+    clade: str,
+    grid_res: int,
+    density: float = DEFAULT_DENSITY_KG_M3,
+) -> dict[str, Any]:
+    """Slice interior voxels across rigid segments and compute mass, CoM, and regularized inertia tensors."""
+    voxel_vol = voxel_size ** 3
     seg_names = list(meta["segments"].keys())
     sample_pts_list = []
     sample_seg_idx = []
@@ -121,11 +139,9 @@ def compute_standing_envelope_and_inertia(
         sample_pts_list.append(s_pts)
         sample_seg_idx.append(np.full(len(s_pts), idx, dtype=np.int32))
 
-    all_seg_pts = np.vstack(sample_pts_list)
-    all_seg_ids = np.concatenate(sample_seg_idx)
-    tree = cKDTree(all_seg_pts)
+    tree = cKDTree(np.vstack(sample_pts_list))
     _, nn_idx = tree.query(inside_pts_world, k=1)
-    voxel_seg_ids = all_seg_ids[nn_idx]
+    voxel_seg_ids = np.concatenate(sample_seg_idx)[nn_idx]
 
     inertial_data: dict[str, Any] = {}
     total_mass = 0.0
@@ -144,7 +160,6 @@ def compute_standing_envelope_and_inertia(
             com_local = com_world - origin
             rel = seg_voxels - com_world
             m_v = mass_kg / len(seg_voxels)
-            # Point-mass + voxel-cube inertia around segment CoM
             voxel_box_I = m_v * (voxel_size ** 2) / 6.0
             Ixx = float(np.sum(m_v * (rel[:, 1] ** 2 + rel[:, 2] ** 2)) + len(seg_voxels) * voxel_box_I)
             Iyy = float(np.sum(m_v * (rel[:, 0] ** 2 + rel[:, 2] ** 2)) + len(seg_voxels) * voxel_box_I)
@@ -154,7 +169,6 @@ def compute_standing_envelope_and_inertia(
             Iyz = float(-np.sum(m_v * rel[:, 1] * rel[:, 2]))
             I_mat = np.array([[Ixx, Ixy, Ixz], [Ixy, Iyy, Iyz], [Ixz, Iyz, Izz]], dtype=np.float64)
         else:
-            # Fallback to bone bounding-box estimate if segment is very thin
             b_local = np.array(info["bounds_local"], dtype=np.float64)
             ext = np.maximum(b_local[1] - b_local[0], 0.15)
             vol_m3 = float(np.prod(ext) * 0.5)
@@ -198,6 +212,34 @@ def compute_standing_envelope_and_inertia(
     out_json.write_text(json.dumps(out, indent=2))
     print(f"Computed inertial properties -> {out_json} (total_mass={total_mass:.1f} kg, total_vol={total_vol:.2f} m^3)")
     return out
+
+
+def compute_standing_envelope_and_inertia(
+    rig_dir: Path,
+    ckpt_path: Path,
+    out_glb: Path,
+    grid_res: int = 96,
+    clade: str = "crocodylia",
+    density: float = DEFAULT_DENSITY_KG_M3,
+) -> dict[str, Any]:
+    """Run osteowrap on standing skeleton, slice envelope per segment, and compute mass/inertia."""
+    meta = json.loads((rig_dir / "rig_metadata.json").read_text())
+    bone_mesh = trimesh.load(Path(meta["standing_skeleton_ply"]), force="mesh")
+    env_mesh, _, inside_pts_world, voxel_size = run_sdf_grid_prediction(
+        bone_mesh,
+        ckpt_path,
+        clade=clade,
+        traits=GENUS_TRAIT_PRIORS["triceratops"],
+        grid_res=grid_res,
+    )
+    env_ply = rig_dir / "triceratops_standing_envelope.ply"
+    env_mesh.export(env_ply)
+    export_glb(bone_mesh, env_mesh, out_glb)
+    print(f"Exported standing envelope -> {env_ply}")
+    print(f"Exported standing GLB -> {out_glb}")
+    return compute_segment_inertia_from_voxels(
+        rig_dir, meta, inside_pts_world, voxel_size, clade=clade, grid_res=grid_res, density=density
+    )
 
 
 def main() -> None:
