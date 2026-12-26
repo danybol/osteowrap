@@ -156,18 +156,23 @@ def compute_batch_loss(
 
     # Asymmetric + ext_concav + boundary-masked SDF loss
     valid = ~bnd_sub
-    err_fine = clamped_sdf_loss(pred_sdf, sdf_sub, delta=0.10, reduction="none")
-    err_macro = clamped_sdf_loss(macro_sdf, sdf_sub, delta=0.10, reduction="none")
-
-    # Under-prediction penalty (pred > gt inside flesh) & exterior-concavity FP penalty (pred < 0 outside GT)
-    w = torch.ones_like(sdf_sub)
-    w = torch.where((sdf_sub < 0) & (pred_sdf > sdf_sub), w * under_weight, w)
-    w = torch.where((sdf_sub > 0.02) & (pred_sdf < 0.02), w * ext_concav_weight, w)
-    w = torch.where(valid, w, torch.zeros_like(w))
-    denom = w.sum().clamp(min=1.0)
-
-    l_sdf = (err_fine * w).sum() / denom
-    l_macro = (err_macro * w).sum() / denom
+    ext_w = torch.where((sdf_sub > 0.02) & (pred_sdf.detach() < 0.02), ext_concav_weight, 1.0)
+    l_sdf = clamped_sdf_loss(
+        pred_sdf,
+        sdf_sub,
+        clamp_val=0.10,
+        under_weight=under_weight,
+        loss_mask=valid,
+        point_weights=ext_w,
+    )
+    l_macro = clamped_sdf_loss(
+        macro_sdf,
+        sdf_sub,
+        clamp_val=0.10,
+        under_weight=under_weight,
+        loss_mask=valid,
+        point_weights=ext_w,
+    )
     l_eik = eikonal_loss(pred_sdf, q_sub)
     l_exp = focal_bce_with_logits(exp_logits, exp_sub, pos_weight=4.0)
 
@@ -275,21 +280,13 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[phase50] device={device}")
 
-    real_dir = Path(snapshot_download(repo_id=args.real_repo, repo_type="dataset"))
+    real_dir = Path(
+        snapshot_download(repo_id=args.real_repo, repo_type="dataset", allow_patterns=["train/*.npz", "val/*.npz"])
+    )
     syn_dir = Path(snapshot_download(repo_id=args.syn_repo, repo_type="dataset"))
-    idx_data = json.loads((real_dir / "dataset_index.json").read_text())
 
-    train_real, val_real = [], []
-    for sp in idx_data["specimens"]:
-        if not sp.get("in_hf_dataset"):
-            continue
-        p = real_dir / "extracted_512" / sp["id"] / f"{sp['id']}.npz"
-        if not p.exists():
-            continue
-        if sp.get("hf_split") == "val":
-            val_real.append(p)
-        else:
-            train_real.append(p)
+    train_real = sorted((real_dir / "train").glob("*.npz"))
+    val_real = sorted((real_dir / "val").glob("*.npz"))
 
     syn_files = sorted(syn_dir.glob("*.npz"))
     print(f"[phase50] real_train={len(train_real)}, real_val={len(val_real)}, synthetic={len(syn_files)}")
