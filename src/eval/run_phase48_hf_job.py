@@ -11,7 +11,7 @@
 #   "imageio>=2.34",
 #   "imageio-ffmpeg>=0.5",
 #   "huggingface-hub>=0.24",
-#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@main",
+#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@feat/unet-macro-sdf",
 # ]
 # ///
 """HF Jobs GPU runner for Phase 48: 256^3 narrow-band export (OST-145) + 360° studio showcase (OST-146/147)."""

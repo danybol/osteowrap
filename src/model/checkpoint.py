@@ -48,6 +48,10 @@ def load_model_from_checkpoint(
         from src.model.network import OsteoWrapNet
 
         model = OsteoWrapNet(**model_kwargs).to(device)
+    elif resolved_arch == "unet_macro_sdf":
+        from src.model.unet_macro_sdf import UNetMacroSDF
+
+        model = UNetMacroSDF(**model_kwargs).to(device)
     else:
         raise ValueError(f"Unsupported checkpoint architecture: {resolved_arch!r}")
 

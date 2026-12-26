@@ -10,7 +10,7 @@
 #   "matplotlib>=3.8",
 #   "pillow>=10.0",
 #   "huggingface-hub>=0.24",
-#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@main",
+#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@feat/unet-macro-sdf",
 # ]
 # ///
 """OST-064: Held-out val-set diagnostic (GT-vs-pred OST-052 threshold calibration, per-region error/FN, is_exposed PR)."""

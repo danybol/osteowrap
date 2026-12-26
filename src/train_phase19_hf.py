@@ -8,7 +8,7 @@
 #   "trimesh>=4.0",
 #   "huggingface-hub>=0.24",
 #   "pyyaml>=6.0",
-#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@main",
+#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@feat/unet-macro-sdf",
 # ]
 # ///
 """Phase 19 HF Jobs training script for Track A (cvae_sdf) and Track B (hull_flow)."""
@@ -45,6 +45,7 @@ from src.model.losses import (
     soft_dice_loss_with_logits,
 )
 from src.model.shell_sdf import CoarseToFineShellNet
+from src.model.unet_macro_sdf import UNetMacroSDF
 
 
 class Phase19Dataset(Dataset):
@@ -815,9 +816,271 @@ def train_shell_sdf(
     return model, best_val
 
 
+def train_unet_macro_sdf(
+    train_loader: DataLoader,
+    val_loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    lr: float,
+    smoke_test: bool,
+    grid_res: int = 48,
+    base_channels: int = 32,
+    smooth_w: float = 0.15,
+    exp_pos_weight: float = 35.0,
+    exp_focal_gamma: float = 2.0,
+    exp_loss_w: float = 0.12,
+    under_weight: float = 1.5,
+    roi_query_frac: float = 0.35,
+    ext_concav_weight: float = 2.5,
+    head_section_weight: float = 0.35,
+):
+    model = UNetMacroSDF(grid_res=grid_res, base_channels=base_channels).to(device)
+    print(
+        f"Arch=unet_macro_sdf | Params={model.count_parameters():,} | grid_res={grid_res} "
+        f"| base_ch={base_channels} | roi_q={roi_query_frac} | under_w={under_weight} "
+        f"| ext_concav_w={ext_concav_weight} | head_w={head_section_weight}"
+    )
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
+
+    best_val = float("inf")
+    best_state = None
+    max_steps = 20 if smoke_test else None
+    step = 0
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        total_loss = 0.0
+        total_sdf = 0.0
+        total_macro = 0.0
+        n_batches = 0
+
+        for (
+            bone_in,
+            q_pts,
+            q_sdf,
+            _skin_pts,
+            _,
+            clade_id,
+            trait_id,
+            region_id,
+            scale_prior,
+            is_crop_bnd,
+            has_density_gt,
+            q_density,
+            q_material,
+            q_exposed,
+            pres_id,
+            log_phys_scale,
+            has_phys_scale,
+        ) in train_loader:
+            bone_in = bone_in.to(device)
+            b_sz, n_q = q_pts.shape[:2]
+            n_sub = min(2048, n_q)
+            if roi_query_frac > 0.0:
+                n_roi = int(n_sub * roi_query_frac)
+                idx_list = []
+                for bi in range(b_sz):
+                    r_q = torch.linalg.norm(q_pts[bi], dim=-1)
+                    r_thresh = torch.quantile(r_q, 0.55)
+                    roi_mask = (~is_crop_bnd[bi]) & (q_sdf[bi].abs() <= 0.045) & ((r_q >= r_thresh) | (q_exposed[bi] > 0.25))
+                    roi_pool = torch.nonzero(roi_mask, as_tuple=False).squeeze(-1)
+                    if len(roi_pool) >= n_roi and n_roi > 0:
+                        sel_roi = roi_pool[torch.randperm(len(roi_pool))[:n_roi]]
+                        keep_mask = torch.ones(n_q, dtype=torch.bool)
+                        keep_mask[sel_roi] = False
+                        rest_pool = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
+                        sel_rest = rest_pool[torch.randperm(len(rest_pool))[: n_sub - n_roi]]
+                        idx_list.append(torch.cat([sel_roi, sel_rest], dim=0))
+                    else:
+                        idx_list.append(torch.randperm(n_q)[:n_sub])
+                idx_b = torch.stack(idx_list, dim=0)
+            else:
+                idx_b = torch.stack([torch.randperm(n_q)[:n_sub] for _ in range(b_sz)], dim=0)
+
+            b_range_q = torch.arange(b_sz)[:, None]
+            q_sub = q_pts[b_range_q, idx_b].to(device).requires_grad_(True)
+            sdf_sub = q_sdf[b_range_q, idx_b].to(device)
+            loss_mask = (~is_crop_bnd[b_range_q, idx_b]).to(device)
+            exp_sub = q_exposed[b_range_q, idx_b].to(device)
+            dens_sub = q_density[b_range_q, idx_b].to(device)
+            mat_sub = q_material[b_range_q, idx_b].to(device)
+            clade_in, trait_in, region_in, pres_in, scale_mask_in = _apply_dropout(
+                clade_id.to(device),
+                trait_id.to(device),
+                region_id.to(device),
+                pres_id.to(device),
+                has_phys_scale.to(device),
+            )
+            scale_in = scale_prior.to(device)
+
+            opt.zero_grad()
+            pred_sdf, ctx = model(
+                bone_in,
+                q_sub,
+                clade_ids=clade_in,
+                trait_ids=trait_in,
+                body_region_ids=region_in,
+                scan_scale_prior=scale_in,
+                preservation_state_ids=pres_in,
+                log_physical_scale=log_phys_scale.to(device),
+                has_physical_scale=scale_mask_in,
+                return_stats=True,
+            )
+            bd_sub = torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values
+            exp_sub_w = 1.0 + 3.0 * exp_sub
+            if ext_concav_weight != 1.0:
+                ext_fp_mask = (sdf_sub > 0.01) & (pred_sdf.detach() < 0.0) & (bd_sub < 0.25)
+                exp_sub_w = exp_sub_w * torch.where(ext_fp_mask, float(ext_concav_weight), 1.0)
+            if head_section_weight != 1.0:
+                is_head = (region_id.to(device) == REGION_TO_ID["head_neck"]).unsqueeze(1)
+                exp_sub_w = exp_sub_w * torch.where(is_head, float(head_section_weight), 1.0)
+
+            l_sdf = clamped_sdf_loss(
+                pred_sdf, sdf_sub, under_weight=under_weight, loss_mask=loss_mask, point_weights=exp_sub_w
+            )
+            macro_sdf_world = ctx["macro_sdf"] * ctx["rms"].squeeze(-1)
+            l_macro = clamped_sdf_loss(
+                macro_sdf_world, sdf_sub, under_weight=under_weight, loss_mask=loss_mask, point_weights=exp_sub_w
+            )
+
+            grads = torch.autograd.grad(
+                outputs=pred_sdf.sum(),
+                inputs=q_sub,
+                create_graph=True,
+                retain_graph=True,
+                only_inputs=True,
+            )[0]
+            grad_norm = torch.sqrt((grads**2).sum(dim=-1) + 1e-8)
+            m_valid = loss_mask.float()
+            l_eik = (((grad_norm - 1.0) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
+
+            loss = l_sdf + 0.5 * l_macro + 0.05 * l_eik
+
+            if smooth_w > 0.0:
+                q_pert = (q_sub.detach() + 0.025 * torch.randn_like(q_sub)).detach()
+                pred_sdf_pert = model.decode_queries(ctx, q_pert)
+                taylor_pred = pred_sdf + (grads * (q_pert - q_sub)).sum(dim=-1)
+                l_sdf_smooth = (((pred_sdf_pert - taylor_pred) ** 2) * m_valid).sum() / m_valid.sum().clamp(min=1.0)
+                loss = loss + smooth_w * l_sdf_smooth
+
+            m_dens = (has_density_gt.to(device).unsqueeze(1) & loss_mask).float()
+            if m_dens.sum() > 0:
+                l_dens = (F.smooth_l1_loss(ctx["pred_density"], dens_sub, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
+                l_mat = (F.cross_entropy(ctx["pred_material_logits"].transpose(1, 2), mat_sub, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
+                loss = loss + 0.05 * l_dens + 0.02 * l_mat
+
+            m_exp = loss_mask.float()
+            l_exp_bce = focal_bce_with_logits(
+                ctx["pred_exposed_logits"], exp_sub, pos_weight=exp_pos_weight, gamma=exp_focal_gamma, mask=m_exp
+            )
+            l_exp_dice = soft_dice_loss_with_logits(ctx["pred_exposed_logits"], exp_sub, mask=m_exp)
+            l_exp_rank = exposure_ranking_loss(
+                ctx["pred_exposed_logits"], exp_sub, hard_neg_mask=(bd_sub <= 0.05) & loss_mask
+            )
+            loss = loss + exp_loss_w * (l_exp_bce + 0.5 * l_exp_dice + 0.25 * l_exp_rank)
+
+            if not torch.isfinite(loss):
+                print(f"[warn] Non-finite loss at epoch={epoch} step={step}: {float(loss.item())}; skipping batch")
+                opt.zero_grad()
+                continue
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+            total_loss += float(loss.item())
+            total_sdf += float(l_sdf.item())
+            total_macro += float(l_macro.item())
+            n_batches += 1
+            step += 1
+            if max_steps and step >= max_steps:
+                break
+
+        scheduler.step()
+        model.eval()
+        val_loss = 0.0
+        with torch.no_grad():
+            for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, is_crop_bnd, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
+                pred = model(
+                    bone_in.to(device),
+                    q_pts.to(device),
+                    clade_ids=clade_id.to(device),
+                    trait_ids=trait_id.to(device),
+                    body_region_ids=region_id.to(device),
+                    scan_scale_prior=scale_prior.to(device),
+                    preservation_state_ids=pres_id.to(device),
+                    log_physical_scale=log_phys_scale.to(device),
+                    has_physical_scale=has_phys_scale.to(device),
+                )
+                val_mask = (~is_crop_bnd).to(device)
+                val_loss += float(clamped_sdf_loss(pred, q_sdf.to(device), loss_mask=val_mask).item())
+        val_loss /= max(1, len(val_loader))
+        if val_loss < best_val:
+            best_val = val_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        nb = max(1, n_batches)
+        print(
+            f"Epoch {epoch:03d} | train={total_loss/nb:.5f} | train_sdf={total_sdf/nb:.5f} "
+            f"| train_macro={total_macro/nb:.5f} | val_sdf={val_loss:.5f}"
+        )
+        if max_steps and step >= max_steps:
+            break
+
+    if best_state is not None:
+        model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
+
+    model.eval()
+    val_grid_res = 48
+    cds = []
+    with torch.no_grad():
+        for bone_in, q_pts, q_sdf, _, _, clade_id, trait_id, region_id, scale_prior, _, _, _, _, _, pres_id, log_phys_scale, has_phys_scale in val_loader:
+            gt_mask = q_sdf.squeeze(0).abs() < 0.045
+            if gt_mask.sum() < 50:
+                continue
+            gt_surf = q_pts.squeeze(0)[gt_mask].to(device)
+            b_xyz_np = bone_in.squeeze(0)[..., :3].cpu().numpy()
+            b_center = 0.5 * (b_xyz_np.min(axis=0) + b_xyz_np.max(axis=0))
+            half_span = float((b_xyz_np.max(axis=0) - b_xyz_np.min(axis=0)).max()) * 0.5 + 0.45
+            gx = np.linspace(b_center[0] - half_span, b_center[0] + half_span, val_grid_res, dtype=np.float32)
+            gy = np.linspace(b_center[1] - half_span, b_center[1] + half_span, val_grid_res, dtype=np.float32)
+            gz = np.linspace(b_center[2] - half_span, b_center[2] + half_span, val_grid_res, dtype=np.float32)
+            xx, yy, zz = np.meshgrid(gx, gy, gz, indexing="ij")
+            grid_pts = np.stack([xx, yy, zz], axis=-1).reshape(-1, 3)
+            step_sz = (2.0 * half_span) / (val_grid_res - 1)
+            ctx = model.encode_context(
+                bone_in.to(device),
+                clade_ids=clade_id.to(device),
+                trait_ids=trait_id.to(device),
+                body_region_ids=region_id.to(device),
+                scan_scale_prior=scale_prior.to(device),
+                preservation_state_ids=pres_id.to(device),
+                log_physical_scale=log_phys_scale.to(device),
+                has_physical_scale=has_phys_scale.to(device),
+            )
+            preds = []
+            for i in range(0, len(grid_pts), 4096):
+                chunk = torch.from_numpy(grid_pts[i : i + 4096]).unsqueeze(0).to(device)
+                preds.append(model.decode_queries(ctx, chunk).squeeze(0).cpu().numpy())
+            sdf_grid = np.concatenate(preds, axis=0).reshape(val_grid_res, val_grid_res, val_grid_res)
+            if not (sdf_grid.min() < 0.0 < sdf_grid.max()):
+                continue
+            pad_val = float(max(sdf_grid.max(), 0.05))
+            verts, _, _, _ = marching_cubes(np.pad(sdf_grid, 1, mode="constant", constant_values=pad_val), level=0.0)
+            verts = (verts - 1.0) * step_sz + np.array([gx[0], gy[0], gz[0]], dtype=np.float32)
+            pred_surf = torch.from_numpy(verts.astype(np.float32)).to(device)
+            if len(pred_surf) > 2048:
+                pred_surf = pred_surf[torch.randperm(len(pred_surf), device=device)[:2048]]
+            if len(gt_surf) > 2048:
+                gt_surf = gt_surf[torch.randperm(len(gt_surf), device=device)[:2048]]
+            cds.append(float(chamfer_distance(pred_surf.unsqueeze(0), gt_surf.unsqueeze(0)).item()))
+    val_cd = float(np.mean(cds)) if cds else float("nan")
+    print(f"Val Chamfer Distance (unet_macro_sdf) = {val_cd:.5f} (n={len(cds)})")
+    return model, best_val
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--arch", choices=["cvae_sdf", "hull_flow", "hybrid_sdf", "shell_sdf"], required=True)
+    parser.add_argument("--arch", choices=["cvae_sdf", "hull_flow", "hybrid_sdf", "shell_sdf", "unet_macro_sdf"], required=True)
     parser.add_argument("--dataset-dir", default="data/dataset")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
@@ -958,6 +1221,16 @@ def main() -> None:
             exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
         )
         prefix = "osteowrap-shell-sdf"
+    elif args.arch == "unet_macro_sdf":
+        model_kwargs = {"grid_res": 48, "base_channels": 32}
+        model, best_val = train_unet_macro_sdf(
+            train_loader, val_loader, device, epochs, args.lr, args.smoke_test,
+            grid_res=48, base_channels=32, smooth_w=args.smooth_w,
+            exp_pos_weight=args.exp_pos_weight, exp_focal_gamma=args.exp_focal_gamma, exp_loss_w=args.exp_loss_w,
+            under_weight=args.under_weight, roi_query_frac=args.roi_query_frac,
+            ext_concav_weight=args.ext_concav_weight, head_section_weight=args.head_section_weight,
+        )
+        prefix = "osteowrap-unet-macro-sdf"
     else:
         model, best_val = train_hull_flow(train_loader, val_loader, device, epochs, args.lr, args.smoke_test)
         prefix = "osteowrap-hull-flow"

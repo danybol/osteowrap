@@ -11,7 +11,7 @@
 #   "pillow>=10.0",
 #   "huggingface-hub>=0.24",
 #   "transformers>=4.44",
-#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@main",
+#   "osteowrap @ git+https://github.com/danybol/osteowrap.git@feat/unet-macro-sdf",
 # ]
 # ///
 """HF Jobs GPU runner for OST-046, OST-047 & OST-052 PNG + automated QA evaluation suite."""
