@@ -40,6 +40,7 @@ from src.eval.highres_export import TARGET_SPECS
 from src.eval.qa_suite import run_qa_for_specimen
 from src.eval.showcase_render import render_specimen_showcase
 from src.model.direct_sdf import DirectMacroSDFNet
+from src.model.exposure_baselines import StandaloneBoneExposureNet
 from src.model.transformer import CLADE_TO_ID
 
 
@@ -64,7 +65,7 @@ def infer_fossil_direct_sdf(
     grid_res: int = 160,
     smooth_sigma: float = 0.35,
     taubin_iters: int = 4,
-    exposure_ctx: dict | None = None,
+    exposure_model: StandaloneBoneExposureNet | None = None,
     hard_exclude_tau: float = 0.65,
 ) -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
     centroid = bone_mesh.vertices.mean(axis=0)
@@ -73,8 +74,10 @@ def infer_fossil_direct_sdf(
     b_norm = bone_mesh.copy()
     b_norm.vertices = b_centered / radius
 
-    b_pts_np, _ = trimesh.sample.sample_surface(b_norm, 4096)
+    b_pts_np, b_fidx = trimesh.sample.sample_surface(b_norm, 4096)
+    b_nrm_np = b_norm.face_normals[b_fidx]
     b_pts = torch.from_numpy(b_pts_np.astype(np.float32)).unsqueeze(0).to(device)
+    b_nrm = torch.from_numpy(b_nrm_np.astype(np.float32)).unsqueeze(0).to(device)
 
     trait_res = resolve_traits(taxon, clade)
     trait_ids = torch.tensor([encode_traits(trait_res["traits"])], dtype=torch.long, device=device)
@@ -98,10 +101,13 @@ def infer_fossil_direct_sdf(
     vol = torch.cat(sdfs, dim=1).reshape(grid_res, grid_res, grid_res).cpu().numpy()
 
     # Optional OST-138 + OST-143 anterior-cranial exposure hard-unwrapping
-    if exposure_ctx is not None and hard_exclude_tau < 1.0:
+    if exposure_model is not None and hard_exclude_tau < 1.0:
+        exp_ctx = _prepare_exposure_ctx(
+            b_pts, b_nrm, clade_id, reg_id, exposure_model=exposure_model, anterior_exposure_guard=True
+        )
         b_all_np, _ = trimesh.sample.sample_surface(b_norm, 8192)
         b_all_t = torch.from_numpy(b_all_np.astype(np.float32)).unsqueeze(0).to(device)
-        p_exp_all = _predict_external_exposure(exposure_ctx, b_all_t).squeeze(0).cpu().numpy()
+        p_exp_all = _predict_external_exposure(exposure_model, exp_ctx, b_all_t).squeeze(0).cpu().numpy()
         ant_mask = compute_anterior_cutoff(b_all_np, quantile=0.35)
         p_exp_all = np.where(ant_mask, p_exp_all, 0.0)
         exp_pts = b_all_np[p_exp_all >= hard_exclude_tau]
@@ -147,7 +153,11 @@ def main() -> None:
     model.load_state_dict(state["model_state"])
     model.eval()
 
-    exp_ctx = _prepare_exposure_ctx(str(exp_path), device)
+    exp_state = torch.load(exp_path, map_location=device, weights_only=False)
+    exposure_model = StandaloneBoneExposureNet(**exp_state.get("model_kwargs", {"d_model": 128})).to(device)
+    exposure_model.load_state_dict(exp_state["model_state_dict"])
+    exposure_model.eval()
+
     out_dir = Path("outputs") / args.run_tag
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -166,7 +176,7 @@ def main() -> None:
             clade=spec["clade"],
             device=device,
             grid_res=args.grid_res,
-            exposure_ctx=exp_ctx,
+            exposure_model=exposure_model,
             hard_exclude_tau=0.65,
         )
         b_norm.export(out_dir / f"{slug}_bone.ply")
