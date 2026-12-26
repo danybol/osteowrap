@@ -352,14 +352,15 @@ def run_ost046_exposure_check(
             sem_p_exp_t = torch.from_numpy(sem_out["is_exposed"].astype(np.float32)).unsqueeze(0).to(device)
 
         with torch.no_grad():
+            use_ext_here = (exposure_model is not None) and (not use_sem_here)
             exp_ctx = (
                 _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
-                if exposure_model is not None
+                if use_ext_here
                 else None
             )
             bone_p_exp = (
                 _predict_external_exposure(exposure_model, exp_ctx, b_pts_t)
-                if (exposure_model is not None and exp_ctx is not None)
+                if (use_ext_here and exp_ctx is not None)
                 else sem_p_exp_t
             )
             ctx_base = model.encode_context(
@@ -682,14 +683,15 @@ def run_full_eval_suite(
             sem_p_exp_t = torch.from_numpy(sem_out["is_exposed"].astype(np.float32)).unsqueeze(0).to(device)
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
+            use_ext_here = (exposure_model is not None) and (not use_sem_here)
             exp_ctx = (
                 _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
-                if exposure_model is not None
+                if use_ext_here
                 else None
             )
             bone_p_exp = (
                 _predict_external_exposure(exposure_model, exp_ctx, b_pts_t)
-                if (exposure_model is not None and exp_ctx is not None)
+                if (use_ext_here and exp_ctx is not None)
                 else sem_p_exp_t
             )
             ctx = model.encode_context(

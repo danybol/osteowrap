@@ -38,11 +38,14 @@ from src.eval.eval_png_suite import (
     _decimate,
     _local_mc,
     _plot_panel,
+    _predict_external_exposure,
+    _prepare_exposure_ctx,
     run_ost046_exposure_check,
     sample_bone_points,
 )
 from src.eval.qa_suite import check_endoskeleton_containment, compute_roi_exposure_metrics, select_fossil_exposure_roi
 from src.model.checkpoint import load_model_from_checkpoint
+from src.model.exposure_baselines import StandaloneBoneExposureNet
 from src.model.semantic_exposure import MultiViewSemanticExposureTagger
 from src.model.transformer import CLADE_TO_ID
 
@@ -50,6 +53,7 @@ from src.model.transformer import CLADE_TO_ID
 def main() -> None:
     parser = argparse.ArgumentParser(description="OST-138 Hard d_bone Exclusion Threshold Sweep")
     parser.add_argument("--ckpt-name", default="osteowrap-hybrid-sdf-mvp-p44-ost131.pt")
+    parser.add_argument("--exposure-ckpt-name", default="osteowrap-exposure-standalone.pt")
     parser.add_argument("--hf-repo", default="Danybol2/osteowrap-mvp")
     parser.add_argument("--hf-dataset", default="Danybol2/osteowrap-dataset-full")
     parser.add_argument("--run-tag", default="phase46_ost138_sweep")
@@ -59,6 +63,13 @@ def main() -> None:
     token = os.environ.get("HF_TOKEN")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     ckpt_path = Path(hf_hub_download(args.hf_repo, args.ckpt_name, token=token))
+    exposure_model: StandaloneBoneExposureNet | None = None
+    if args.exposure_ckpt_name:
+        exp_path = Path(hf_hub_download(args.hf_repo, args.exposure_ckpt_name, token=token))
+        exp_state = torch.load(exp_path, map_location=device)
+        exposure_model = StandaloneBoneExposureNet(**exp_state.get("model_kwargs", {"d_model": 128})).to(device)
+        exposure_model.load_state_dict(exp_state["model_state_dict"])
+        exposure_model.eval()
     ds_dir = Path(
         snapshot_download(
             repo_id=args.hf_dataset,
@@ -91,11 +102,19 @@ def main() -> None:
     pres_id = torch.tensor([PRESERVATION_STATES.index("fresh_live")], dtype=torch.long, device=device)
 
     with torch.no_grad():
-        ctx_base = model.encode_context(
-            bone_in, clade_ids=clade_id, trait_ids=trait_ids, body_region_ids=reg_id, preservation_state_ids=pres_id, sample_z=False
+        exp_ctx = (
+            _prepare_exposure_ctx(b_pts_t, b_nrm_t, clade_id, reg_id, exposure_model=exposure_model)
+            if exposure_model is not None
+            else None
         )
-        _, aux = model.decode_queries(ctx_base, b_pts_t, return_aux=True)
-        p_exp_t = torch.sigmoid(aux["pred_exposed_logits"])
+        if exposure_model is not None and exp_ctx is not None:
+            p_exp_t = _predict_external_exposure(exposure_model, exp_ctx, b_pts_t)
+        else:
+            ctx_base = model.encode_context(
+                bone_in, clade_ids=clade_id, trait_ids=trait_ids, body_region_ids=reg_id, preservation_state_ids=pres_id, sample_z=False
+            )
+            _, aux = model.decode_queries(ctx_base, b_pts_t, return_aux=True)
+            p_exp_t = torch.sigmoid(aux["pred_exposed_logits"])
         p_exp = p_exp_t.squeeze(0).cpu().numpy()
         ctx_excl = model.encode_context(
             bone_in, clade_ids=clade_id, trait_ids=trait_ids, body_region_ids=reg_id, preservation_state_ids=pres_id, sample_z=False, bone_p_exposed=p_exp_t
@@ -121,6 +140,8 @@ def main() -> None:
             zoom_span,
             grid_res=128,
             use_exposure_floor=True,
+            exposure_model=exposure_model,
+            exp_ctx=exp_ctx,
             hard_exclude_tau=tau,
         )
         # Filter b_pts inside zoom box for containment/protrusion check on local mesh
@@ -168,6 +189,7 @@ def main() -> None:
         trex_p,
         mammoth_p,
         out_dir,
+        exposure_model=exposure_model,
         hard_exclude_tau=best_tau,
         sem_tagger=sem_tagger,
         semantic_exposure_targets=("trex",),
