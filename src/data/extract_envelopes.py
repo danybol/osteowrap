@@ -60,7 +60,12 @@ def load_ct_volume(
     tif_files = sorted(
         [
             p
-            for p in list(specimen_dir.glob("**/*.tif")) + list(specimen_dir.glob("**/*.tiff"))
+            for p in (
+                list(specimen_dir.glob("**/*.tif"))
+                + list(specimen_dir.glob("**/*.tiff"))
+                + list(specimen_dir.glob("**/*.TIF"))
+                + list(specimen_dir.glob("**/*.TIFF"))
+            )
             if "__MACOSX" not in p.parts
         ]
     )
