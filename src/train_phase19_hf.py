@@ -351,7 +351,17 @@ def train_cvae_sdf(
                     bone_p_exp = bone_p_exp * keep
                 fwd_kwargs["bone_p_exposed"] = bone_p_exp
             pred_sdf, ctx = model(bone_in, q_sub, **fwd_kwargs)
-            exp_sub_w = (1.0 + 3.0 * exp_sub) if hybrid else None
+            bd_sub = torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values
+            if hybrid:
+                exp_sub_w = 1.0 + 3.0 * exp_sub
+                if ext_concav_weight != 1.0:
+                    ext_fp_mask = (sdf_sub > 0.01) & (pred_sdf.detach() < 0.0) & (bd_sub < 0.25)
+                    exp_sub_w = exp_sub_w * torch.where(ext_fp_mask, float(ext_concav_weight), 1.0)
+                if head_section_weight != 1.0:
+                    is_head = (region_id.to(device) == REGION_TO_ID["head_neck"]).unsqueeze(1)
+                    exp_sub_w = exp_sub_w * torch.where(is_head, float(head_section_weight), 1.0)
+            else:
+                exp_sub_w = None
             l_sdf = clamped_sdf_loss(
                 pred_sdf, sdf_sub, under_weight=under_w, loss_mask=loss_mask, point_weights=exp_sub_w
             )
@@ -418,7 +428,6 @@ def train_cvae_sdf(
                     l_mat = (F.cross_entropy(ctx["pred_material_logits"].transpose(1, 2), mat_tgt, reduction="none") * m_dens).sum() / m_dens.sum().clamp(min=1.0)
                     loss = loss + 0.05 * l_dens + 0.02 * l_mat
                 exp_tgt = exp_sub
-                bd_sub = torch.cdist(q_sub.detach(), bone_in[..., :3]).min(dim=-1).values
                 m_exp = loss_mask.float()
                 l_exp_bce = focal_bce_with_logits(
                     ctx["pred_exposed_logits"],
@@ -843,6 +852,8 @@ def main() -> None:
     parser.add_argument("--sv-r-hit", type=float, default=0.055, help="Surfel hit radius in RMS space for OST-119")
     parser.add_argument("--sv-t-max", type=float, default=1.25, help="Ray truncation distance in RMS space for OST-119")
     parser.add_argument("--use-semantic-exposure", action="store_true", help="OST-124: Endoskeleton-only d_bone + semantic exposure kNN channel")
+    parser.add_argument("--ext-concav-weight", type=float, default=1.0, help="OST-141: Negative-margin weight for exterior-concavity FP")
+    parser.add_argument("--head-section-weight", type=float, default=1.0, help="OST-141: Loss weight for partial head_neck scans")
     parser.add_argument("--roi-query-frac", type=float, default=0.0, help="Fraction of batch queries from near-surface peripheral/exposed ROI")
     parser.add_argument("--ckpt-suffix", default="", help="Optional suffix for HF repo checkpoint filename")
     parser.add_argument("--out-dir", default="outputs/checkpoints")
@@ -933,6 +944,8 @@ def main() -> None:
             sv_r_hit=args.sv_r_hit,
             sv_t_max=args.sv_t_max,
             use_semantic_exposure=args.use_semantic_exposure,
+            ext_concav_weight=args.ext_concav_weight,
+            head_section_weight=args.head_section_weight,
         )
         prefix = "osteowrap-hybrid-sdf"
     elif args.arch == "shell_sdf":
