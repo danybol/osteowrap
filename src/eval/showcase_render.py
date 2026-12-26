@@ -47,8 +47,13 @@ def _decimate(mesh: trimesh.Trimesh, max_faces: int = 45000) -> trimesh.Trimesh:
     return trimesh.Trimesh(vertices=v, faces=f, process=True)
 
 
-def align_mesh_pair_pca(bone: trimesh.Trimesh, skin: trimesh.Trimesh) -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
-    """Align longest horizontal XY PCA axis to Y so Lateral/Front/3-4 views are consistent."""
+def align_mesh_pair_pca(
+    bone: trimesh.Trimesh,
+    skin: trimesh.Trimesh,
+    level_standing: bool = True,
+    is_biped: bool = False,
+) -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
+    """Align longest horizontal XY PCA axis to Y and rigidly rotate (SO(3), zero deformation) to level standing pose."""
     b_out = bone.copy()
     s_out = skin.copy()
     b_xy = b_out.vertices[:, :2] - b_out.vertices[:, :2].mean(axis=0)
@@ -59,6 +64,38 @@ def align_mesh_pair_pca(bone: trimesh.Trimesh, skin: trimesh.Trimesh) -> tuple[t
     rot_z = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     b_out.vertices = b_out.vertices @ rot_z.T
     s_out.vertices = s_out.vertices @ rot_z.T
+
+    if level_standing and len(b_out.vertices) > 16:
+        for _ in range(3):
+            v = b_out.vertices
+            xm = float(np.median(v[:, 0]))
+            p_l = v[v[:, 0] < xm]
+            p_r = v[v[:, 0] >= xm]
+            if len(p_l) > 0 and len(p_r) > 0:
+                il, ir = int(np.argmin(p_l[:, 2])), int(np.argmin(p_r[:, 2]))
+                dx = float(p_r[ir, 0] - p_l[il, 0])
+                dz = float(p_r[ir, 2] - p_l[il, 2])
+                if abs(dx) > 1e-4 and abs(dz) > 0.02:
+                    ry = float(np.clip(np.arctan2(dz, dx), -np.deg2rad(15.0), np.deg2rad(15.0)))
+                    cy, sy = np.cos(ry), np.sin(ry)
+                    rot_y = np.array([[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]], dtype=np.float64)
+                    b_out.vertices = b_out.vertices @ rot_y.T
+                    s_out.vertices = s_out.vertices @ rot_y.T
+            if not is_biped:
+                v = b_out.vertices
+                ym = float(np.median(v[:, 1]))
+                p_a = v[v[:, 1] < ym]
+                p_p = v[v[:, 1] >= ym]
+                if len(p_a) > 0 and len(p_p) > 0:
+                    ia, ip = int(np.argmin(p_a[:, 2])), int(np.argmin(p_p[:, 2]))
+                    dy = float(p_p[ip, 1] - p_a[ia, 1])
+                    dz = float(p_p[ip, 2] - p_a[ia, 2])
+                    if abs(dy) > 1e-4 and abs(dz) > 0.02:
+                        rx = float(np.clip(np.arctan2(-dz, dy), -np.deg2rad(15.0), np.deg2rad(15.0)))
+                        cx, sx = np.cos(rx), np.sin(rx)
+                        rot_x = np.array([[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]], dtype=np.float64)
+                        b_out.vertices = b_out.vertices @ rot_x.T
+                        s_out.vertices = s_out.vertices @ rot_x.T
     return b_out, s_out
 
 
@@ -446,7 +483,12 @@ def render_specimen_showcase(
     device: torch.device | None = None,
 ) -> dict[str, Path]:
     """Generate full studio showcase package (solid+ivory & cutaway 360° spins, hero 1080p still, auto-zoomed close-up)."""
-    b_r, s_r = align_mesh_pair_pca(_decimate(bone, max_render_faces), _decimate(skin, max_render_faces))
+    b_r, s_r = align_mesh_pair_pca(
+        _decimate(bone, max_render_faces),
+        _decimate(skin, max_render_faces),
+        level_standing=True,
+        is_biped=(slug == "trex"),
+    )
     all_v = np.vstack([b_r.vertices, s_r.vertices])
     b_min, b_max = all_v.min(axis=0), all_v.max(axis=0)
     center = 0.5 * (b_min + b_max)

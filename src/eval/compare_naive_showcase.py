@@ -149,7 +149,12 @@ def main() -> None:
         pw, ph = 640, 420
         sheet = Image.new("RGB", (pw * 3, ph * 2), (10, 14, 23))
         for col, (m_title, s_mesh, met) in enumerate(methods):
-            b_r, s_r = align_mesh_pair_pca(_decimate(bone, 24000), _decimate(s_mesh, 24000))
+            b_r, s_r = align_mesh_pair_pca(
+                _decimate(bone, 24000),
+                _decimate(s_mesh, 24000),
+                level_standing=True,
+                is_biped=(slug == "trex"),
+            )
             all_v = np.vstack([b_r.vertices, s_r.vertices])
             b_min, b_max = all_v.min(axis=0), all_v.max(axis=0)
             center = 0.5 * (b_min + b_max)
