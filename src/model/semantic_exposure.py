@@ -149,12 +149,13 @@ def backproject_multiview_masks(
     masks_2d: Sequence[np.ndarray],
     min_visible_views: int = 2,
     consensus_thresh: float = 0.45,
+    max_exposed_frac: float = 0.20,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Back-project 2D confidence masks `[0, 1]` onto 3D vertices via visibility-normalized consensus.
 
     Returns:
         `p_exposed`: `(N,)` float32 consensus probability in `[0, 1]`.
-        `is_exposed`: `(N,)` bool mask (`vis_count >= min_visible_views` and `p_exposed >= consensus_thresh`).
+        `is_exposed`: `(N,)` bool mask (`vis_count >= min_visible_views` and `p_exposed >= eff_thresh`).
     """
     hit_sum = np.zeros(num_vertices, dtype=np.float64)
     vis_cnt = np.zeros(num_vertices, dtype=np.float64)
@@ -165,7 +166,6 @@ def backproject_multiview_masks(
             continue
         vids = vid_map[fg]
         scores = np.asarray(mask, dtype=np.float64)[fg]
-        # Per-view max/mean per visible vertex so splat size doesn't bias weights
         u_vids, inv = np.unique(vids, return_inverse=True)
         v_max = np.zeros(len(u_vids), dtype=np.float64)
         np.maximum.at(v_max, inv, np.clip(scores, 0.0, 1.0))
@@ -175,12 +175,17 @@ def backproject_multiview_masks(
     p_exposed = np.zeros(num_vertices, dtype=np.float32)
     valid = vis_cnt > 0
     p_exposed[valid] = (hit_sum[valid] / vis_cnt[valid]).astype(np.float32)
-    is_exposed = (vis_cnt >= float(min_visible_views)) & (p_exposed >= float(consensus_thresh))
+    eff_thresh = float(consensus_thresh)
+    is_exposed = (vis_cnt >= float(min_visible_views)) & (p_exposed >= eff_thresh)
+    if max_exposed_frac < 1.0 and float(np.mean(is_exposed)) > max_exposed_frac:
+        q_thresh = float(np.quantile(p_exposed[vis_cnt >= float(min_visible_views)], 1.0 - max_exposed_frac)) if np.any(vis_cnt >= float(min_visible_views)) else eff_thresh
+        eff_thresh = max(eff_thresh, q_thresh)
+        is_exposed = (vis_cnt >= float(min_visible_views)) & (p_exposed >= eff_thresh)
     return p_exposed, is_exposed
 
 
 def _load_clipseg_segmenter(device: str = "cpu") -> Callable[[Sequence[np.ndarray], Sequence[str]], list[np.ndarray]]:
-    """Lazy-load zero-shot CLIPSeg open-vocab 2D segmenter from Hugging Face transformers."""
+    """Lazy-load zero-shot CLIPSeg with contrastive endoskeleton-vs-exposed prompting."""
     from PIL import Image
     from transformers import CLIPSegForImageSegmentation, CLIPSegProcessor
 
@@ -188,22 +193,27 @@ def _load_clipseg_segmenter(device: str = "cpu") -> Callable[[Sequence[np.ndarra
     processor = CLIPSegProcessor.from_pretrained(model_id)
     model = CLIPSegForImageSegmentation.from_pretrained(model_id).to(device)
     model.eval()
+    neg_prompts = ["skeleton bone", "ribcage", "vertebrae spine", "limb bone", "skull bone"]
 
     def _run(images: Sequence[np.ndarray], prompts: Sequence[str]) -> list[np.ndarray]:
         out_masks: list[np.ndarray] = []
-        prompt_list = list(prompts)
+        pos_list = list(prompts)
+        all_prompts = pos_list + neg_prompts
+        n_pos = len(pos_list)
         for img_np in images:
             h, w = img_np.shape[:2]
             pil_img = Image.fromarray(img_np)
             inputs = processor(
-                text=prompt_list,
-                images=[pil_img] * len(prompt_list),
+                text=all_prompts,
+                images=[pil_img] * len(all_prompts),
                 padding="max_length",
                 return_tensors="pt",
             ).to(device)
             with torch.no_grad():
                 logits = model(**inputs).logits  # (P, H', W')
-                probs = torch.sigmoid(logits).max(dim=0).values
+                pos_max = logits[:n_pos].max(dim=0).values
+                neg_max = logits[n_pos:].max(dim=0).values
+                probs = torch.sigmoid(pos_max - neg_max - 1.0)
                 prob_rs = torch.nn.functional.interpolate(
                     probs.unsqueeze(0).unsqueeze(0),
                     size=(h, w),

@@ -632,7 +632,7 @@ def run_full_eval_suite(
         sem_p_exp_t = None
         if sem_tagger is not None:
             sem_out = sem_tagger.tag_points(b_pts, normals=b_nrm)
-            sem_p_exp_t = torch.from_numpy(sem_out["p_exposed"]).unsqueeze(0).to(device)
+            sem_p_exp_t = torch.from_numpy(sem_out["is_exposed"].astype(np.float32)).unsqueeze(0).to(device)
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device.type == "cuda")):
             exp_ctx = (
