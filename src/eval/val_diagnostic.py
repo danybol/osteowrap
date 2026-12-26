@@ -654,7 +654,7 @@ def run_scorecard_vs_baselines(
                     bsdf_chunks.append((aux["bridged_sdf"] * rms).squeeze(0).cpu().numpy())
                 else:
                     ch_rms = normalize_by_rms(ch, ctx["centroid"], ctx["rms"])
-                    bs = compute_bridged_sdf_rms(ctx["b_xyz_rms"], ch_rms, grid_res=model.bridged_grid_res, close_radius=0.33, flood_fill=True, precomputed=b_vol).squeeze(-1)
+                    bs = compute_bridged_sdf_rms(ctx["b_xyz_rms"], ch_rms, grid_res=getattr(model, "bridged_grid_res", 96), close_radius=0.33, flood_fill=True, precomputed=b_vol).squeeze(-1)
                     bsdf_chunks.append((bs * rms).squeeze(0).cpu().numpy())
                 neur_chunks.append(pn.squeeze(0).cpu().numpy())
 
