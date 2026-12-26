@@ -280,22 +280,23 @@ def audit_skin_mesh(bone_mesh: trimesh.Trimesh, skin_mesh: trimesh.Trimesh) -> t
     return True, "ok"
 
 
-def _is_jar_artifact(mask: np.ndarray) -> bool:
+def _is_jar_artifact(mask: np.ndarray, allow_z_crop: bool = False) -> bool:
     """Detect if the extracted skin mask is a CT container/jar/bore filling the volume."""
     vol_frac = float(mask.mean())
     if vol_frac > 0.60:
         return True
-    # Check how much of the 6 outer bounding-box faces are touched by the mask
+    # Check how much of the 6 outer bounding-box faces (or 4 lateral faces when Z-cropped) are touched
     faces = [
-        mask[0, :, :], mask[-1, :, :],
         mask[:, 0, :], mask[:, -1, :],
         mask[:, :, 0], mask[:, :, -1],
     ]
+    if not allow_z_crop:
+        faces.extend([mask[0, :, :], mask[-1, :, :]])
     border_frac = float(np.mean([f.mean() for f in faces]))
     if border_frac > 0.35:
         return True
     # Catch cylindrical CT-bore / jar artifacts that stay inside the square FOV
-    if mask.shape[0] >= 16:
+    if (not allow_z_crop) and mask.shape[0] >= 16:
         slice_fracs = mask.reshape(mask.shape[0], -1).mean(axis=1)
         mean_sf = float(slice_fracs.mean())
         if mean_sf > 0.20 and float(slice_fracs[0]) > 0.20 and float(slice_fracs[-1]) > 0.20:
@@ -336,6 +337,7 @@ def extract_pair(
     vol: np.ndarray,
     spacing: tuple[float, float, float],
     target_faces: int = 30000,
+    allow_z_crop: bool = False,
 ) -> tuple[trimesh.Trimesh, trimesh.Trimesh]:
     vmin, vmax = float(np.percentile(vol, 1.0)), float(np.percentile(vol, 99.9))
     if vmin < -1200.0 and vmax > -500.0:
@@ -363,7 +365,7 @@ def extract_pair(
         cand = ndimage.binary_closing(cand, structure=close_struct, iterations=1)
         cand = ndimage.binary_fill_holes(cand)
         cand = _largest_components(cand, min_rel_size=0.5, max_keep=1)
-        if not _is_jar_artifact(cand):
+        if not _is_jar_artifact(cand, allow_z_crop=allow_z_crop):
             skin_mask = cand
             break
 
