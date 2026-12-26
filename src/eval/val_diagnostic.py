@@ -646,7 +646,7 @@ def run_scorecard_vs_baselines(
             rms = ctx["rms"].squeeze(-1)
             b_vol = ctx.get("bridged_vol")
             if b_vol is None:
-                b_vol = precompute_bridged_volume_rms(ctx["b_xyz_rms"], grid_res=model.bridged_grid_res, close_radius=0.33, flood_fill=True, torso_only=model.torso_only_bridged, region_ids=torch.tensor([region_id], dtype=torch.long, device=device))
+                b_vol = precompute_bridged_volume_rms(ctx["b_xyz_rms"], grid_res=getattr(model, "bridged_grid_res", 96), close_radius=0.33, flood_fill=True, torso_only=getattr(model, "torso_only_bridged", True), region_ids=torch.tensor([region_id], dtype=torch.long, device=device))
             for i in range(0, len(gpts), 32768):
                 ch = torch.from_numpy(gpts[i : i + 32768]).unsqueeze(0).to(device)
                 pn, aux = model.decode_queries(ctx, ch, use_exposure_floor=True, return_aux=True)
